@@ -329,6 +329,30 @@ impl Spot {
         self.gpd
     }
 
+    /// Whether internal detector invariants hold (used after snapshot restore).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.cfg.calibration > 0
+            && self.cfg.max_peaks > 0
+            && self.cfg.min_peaks > 0
+            && self.cfg.risk.is_finite()
+            && self.cfg.risk > 0.0
+            && self.cfg.risk < 1.0
+            && self.cfg.init_quantile.is_finite()
+            && self.cfg.init_quantile > 0.0
+            && self.cfg.init_quantile < 1.0
+            && self.calibration.len() <= self.cfg.calibration
+            && self.calibration.iter().all(|v| v.is_finite())
+            && self.peaks.len() <= self.cfg.max_peaks
+            && self.peaks.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && self.t.is_none_or(f64::is_finite)
+            && !self.z_q.is_nan()
+            && self.fallback.0.is_finite()
+            && self.fallback.1.is_finite()
+            && self.fallback.1 >= 0.0
+            && self.gpd.is_none_or(|g| g.sigma.is_finite() && g.sigma > 0.0 && g.xi.is_finite())
+    }
+
     /// Estimated probability of observing a value at least `x`, without
     /// updating the detector. `None` while calibrating.
     #[must_use]

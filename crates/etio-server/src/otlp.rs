@@ -188,10 +188,22 @@ impl Receiver {
             }
             "zstd" => {
                 let mut out = Vec::new();
-                let decoder = zstd::stream::read::Decoder::new(body.as_ref())
+                let mut decoder = zstd::stream::read::Decoder::new(body.as_ref())
                     .map_err(|_| (StatusCode::BAD_REQUEST, "invalid zstd body".into()))?;
+                // Cap zstd's internal back-reference window to the configured
+                // decompression ceiling (default zstd allows 128 MiB per request).
+                let win_log = self.max_decompressed.next_power_of_two().trailing_zeros().clamp(10, 25);
+                decoder
+                    .window_log_max(win_log)
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "invalid zstd decoder parameters".into()))?;
                 let mut reader = decoder.take(limit.saturating_add(1));
-                if reader.read_to_end(&mut out).is_err() {
+                if let Err(e) = reader.read_to_end(&mut out) {
+                    if e.to_string().contains("too much memory") {
+                        return Err((
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "zstd window exceeds the decompressed limit".into(),
+                        ));
+                    }
                     return Err((StatusCode::BAD_REQUEST, "invalid zstd body".into()));
                 }
                 if out.len() > self.max_decompressed {

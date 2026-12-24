@@ -261,6 +261,9 @@ fn split(input: &RcaInput, cfg: &RcaConfig) -> Result<(Split, Vec<f64>), RcaErro
         return Err(RcaError::BadTimes);
     }
     let t0 = input.anomaly_time;
+    if !t0.is_finite() {
+        return Err(RcaError::AnomalyTime(t0));
+    }
     let abnormal_start = times.partition_point(|&t| t < t0);
     let reference_start = cfg.reference_window_s.map_or(0, |w| times.partition_point(|&t| t < t0 - w));
     let abnormal_end =
@@ -607,5 +610,23 @@ mod tests {
         assert!((r.reference.0 - (input.anomaly_time - 60.0)).abs() < 1e-9);
         assert!((r.abnormal.1 - (input.anomaly_time + 119.0)).abs() < 1e-9);
         assert_eq!(r.ranking[0].service, "cart");
+    }
+
+    #[test]
+    fn adversarial_non_finite_and_extreme_values_stay_finite() {
+        let mut bad = incident(7);
+        bad.anomaly_time = f64::NAN;
+        assert!(matches!(analyze(&bad, &RcaConfig::default()), Err(RcaError::AnomalyTime(_))));
+        bad.anomaly_time = f64::INFINITY;
+        assert!(matches!(analyze(&bad, &RcaConfig::default()), Err(RcaError::AnomalyTime(_))));
+
+        let mut extreme = incident(7);
+        let mid = extreme.times.len() / 2;
+        for v in &mut extreme.series[0].values[mid..] {
+            *v = f64::MAX;
+        }
+        let r = analyze(&extreme, &RcaConfig::default()).unwrap();
+        assert!(!r.ranking.is_empty());
+        assert!(r.ranking.iter().all(|c| c.score.is_finite() && c.probability.is_finite()));
     }
 }

@@ -165,7 +165,8 @@ impl Running {
                 .accept_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Zstd)
                 .max_decoding_message_size(limit);
-            let mut builder = tonic::transport::Server::builder();
+            let mut builder =
+                tonic::transport::Server::builder().tcp_nodelay(true).concurrency_limit_per_connection(256);
             if let Some(t) = &cfg.tls {
                 builder = builder.tls_config(tls::grpc_config(t)?)?;
             }
@@ -272,15 +273,7 @@ fn spawn_http(
     tokio::spawn(async move {
         match tls {
             Some(config) => tls::serve(listener, router, config, shutdown).await,
-            None => {
-                let mut rx = shutdown;
-                let signal = async move {
-                    let _ = rx.changed().await;
-                };
-                if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(signal).await {
-                    tracing::error!(error = %e, "HTTP server failed");
-                }
-            }
+            None => tls::serve_plain(listener, router, shutdown).await,
         }
     })
 }

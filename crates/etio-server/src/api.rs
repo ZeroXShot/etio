@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -34,8 +34,14 @@ use etio_core::{Resolution, Timestamp};
 use etio_engine::cluster::{Collector, CollectorStats, EdgeStatus};
 use etio_engine::{Engine, Event, Incident, IncidentStatus, Silence};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+
+/// Maximum JSON request body size accepted by `/api/v1/*` endpoints.
+const MAX_API_BODY_BYTES: usize = 256 << 10;
+/// Maximum concurrent `/api/v1/events` SSE subscribers.
+const MAX_SSE_SUBSCRIBERS: usize = 64;
 
 use crate::actor::{EngineHandle, wall_now};
 use crate::auth::Auth;
@@ -199,6 +205,9 @@ async fn values(State(st): State<ApiState>, Query(q): Query<ValuesQuery>) -> Res
     {
         return Err(ApiError(StatusCode::BAD_REQUEST, "from must not exceed to".into()));
     }
+    if q.service.len() > 256 || q.name.len() > 256 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "service and name must be at most 256 characters".into()));
+    }
     let out = st
         .engine
         .with_engine(move |e: &mut Engine| {
@@ -267,6 +276,14 @@ async fn incidents(
 ) -> Result<Json<Vec<IncidentSummary>>, ApiError> {
     if q.from.is_some_and(|v| !v.is_finite()) || q.to.is_some_and(|v| !v.is_finite()) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "from and to must be finite numbers".into()));
+    }
+    if let (Some(f), Some(t)) = (q.from, q.to)
+        && f > t
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "from must not exceed to".into()));
+    }
+    if q.service.as_ref().is_some_and(|s| s.len() > 256) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "service filter exceeds 256 characters".into()));
     }
     if let Some(ref s) = q.status
         && !matches!(s.as_str(), "open" | "resolved")
@@ -417,8 +434,9 @@ async fn reanalyze_incident(
     let result = st
         .engine
         .with_engine(move |e: &mut Engine| {
-            let end =
-                inc.resolved_at.map(|_| inc.last_anomaly_at.saturating_add(2 * e.config().resolution().as_nanos()));
+            let end = inc
+                .resolved_at
+                .map(|_| inc.last_anomaly_at.saturating_add(e.config().resolution().as_nanos().saturating_mul(2)));
             let input = e.rca_input_between(inc.start, end)?;
             let cfg = RcaConfig { method: req.method.unwrap_or(e.config().rca.method), ..e.config().rca.clone() };
             etio_analysis::rca::analyze(&input, &cfg)
@@ -670,10 +688,11 @@ fn parse_rfc3339(s: &str) -> Option<f64> {
 async fn alertmanager(State(st): State<ApiState>, Json(p): Json<AlertmanagerPayload>) -> ApiResult<Vec<AlertAnalysis>> {
     let mut out = Vec::new();
     for alert in p.alerts.into_iter().filter(|a| a.status == "firing").take(20) {
-        let Some(t) = parse_rfc3339(&alert.starts_at) else {
+        let parsed = if alert.starts_at.len() <= 64 { parse_rfc3339(&alert.starts_at) } else { None };
+        let Some(t) = parsed else {
             out.push(AlertAnalysis {
                 alert: alert.labels,
-                starts_at: alert.starts_at,
+                starts_at: alert.starts_at.chars().take(64).collect(),
                 ranking: vec![],
                 error: Some("unparseable startsAt".into()),
             });
@@ -693,8 +712,15 @@ async fn alertmanager(State(st): State<ApiState>, Json(p): Json<AlertmanagerPayl
     Ok(Json(out))
 }
 
-async fn events(State(st): State<ApiState>) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
-    let stream = BroadcastStream::new(st.engine.subscribe()).filter_map(|msg| {
+async fn events(
+    State(st): State<ApiState>,
+    axum::Extension(sse_permits): axum::Extension<Arc<Semaphore>>,
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    let permit: OwnedSemaphorePermit = sse_permits
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "maximum SSE subscribers reached".into()))?;
+    let stream = BroadcastStream::new(st.engine.subscribe()).filter_map(move |msg| {
+        let _guard = &permit;
         let event = msg.ok()?;
         let name = match &*event {
             Event::IncidentOpened { .. } => "incident_opened",
@@ -704,7 +730,7 @@ async fn events(State(st): State<ApiState>) -> Sse<impl tokio_stream::Stream<Ite
         let data = serde_json::to_string(&*event).ok()?;
         Some(Ok(SseEvent::default().event(name).data(data)))
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 async fn metrics(State(st): State<ApiState>) -> Response {
@@ -761,6 +787,8 @@ pub fn router(state: ApiState, ui_dir: Option<PathBuf>) -> Router {
         .route("/analyze", post(analyze))
         .route("/alerts/alertmanager", post(alertmanager))
         .route("/events", get(events))
+        .layer(axum::Extension(Arc::new(Semaphore::new(MAX_SSE_SUBSCRIBERS))))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .route_layer(axum::middleware::from_fn_with_state(state.auth.clone(), crate::auth::require_read));
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))

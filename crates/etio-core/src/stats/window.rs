@@ -414,6 +414,23 @@ mod tests {
         assert!(w.mad().abs() < 1e-12);
     }
 
+    #[test]
+    fn rejects_crafted_deserialised_windows() {
+        let bad_head: SortedWindow =
+            serde_json::from_str(r#"{"capacity":4,"order":[1.0],"head":5,"sorted":[1.0],"zero_len":0}"#).unwrap();
+        assert!(!bad_head.is_valid());
+        let bad_zero: SortedWindow =
+            serde_json::from_str(r#"{"capacity":4,"order":[0.0],"head":0,"sorted":[0.0],"zero_len":2}"#).unwrap();
+        assert!(!bad_zero.is_valid());
+        let huge_zero: SortedWindow =
+            serde_json::from_str(r#"{"capacity":4,"order":[],"head":0,"sorted":[],"zero_len":1000}"#).unwrap();
+        assert!(!huge_zero.is_valid());
+        let unsorted: SortedWindow =
+            serde_json::from_str(r#"{"capacity":4,"order":[2.0,1.0],"head":0,"sorted":[2.0,1.0],"zero_len":0}"#)
+                .unwrap();
+        assert!(!unsorted.is_valid());
+    }
+
     proptest! {
         #[test]
         fn matches_batch_statistics(

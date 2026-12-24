@@ -87,6 +87,51 @@ pub fn grpc_config(cfg: &TlsConfig) -> anyhow::Result<tonic::transport::ServerTl
     Ok(tls)
 }
 
+/// Serves `router` over plaintext HTTP with the same connection limit and
+/// HTTP/1 header read timeout used by [`serve`] (slowloris and FD-exhaustion
+/// defence).
+pub async fn serve_plain(listener: TcpListener, router: Router, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (tcp, peer) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(error = %e, "accept failed");
+                    continue;
+                }
+            },
+            _ = shutdown.changed() => break,
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            tracing::warn!(%peer, "HTTP connection limit reached; rejecting");
+            drop(tcp);
+            continue;
+        };
+        let _ = tcp.set_nodelay(true);
+        let (router, mut conn_shutdown) = (router.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let service = hyper_util::service::TowerToHyperService::new(router);
+            let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            builder.http1().timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
+            let conn = builder.serve_connection(TokioIo::new(tcp), service);
+            tokio::pin!(conn);
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(e) = res {
+                        tracing::debug!(%peer, error = %e, "connection error");
+                    }
+                }
+                _ = conn_shutdown.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), conn).await;
+                }
+            }
+        });
+    }
+}
+
 /// Serves `router` over TLS until `shutdown` resolves.
 pub async fn serve(
     listener: TcpListener,

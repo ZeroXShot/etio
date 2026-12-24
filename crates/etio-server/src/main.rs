@@ -171,8 +171,22 @@ fn init_logging(cfg: &ServerConfig) {
     }
 }
 
+/// Maximum size of a model JSON file accepted by the CLI.
+const MAX_MODEL_BYTES: u64 = 4 << 20;
+/// Maximum size of an offline `analyze` JSON input read from disk or stdin.
+const MAX_ANALYZE_INPUT_BYTES: u64 = 256 << 20;
+
+fn read_bounded(mut reader: impl std::io::Read, limit: u64, label: &str) -> anyhow::Result<String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    reader.by_ref().take(limit.saturating_add(1)).read_to_end(&mut buf).with_context(|| format!("reading {label}"))?;
+    anyhow::ensure!((buf.len() as u64) <= limit, "{label} exceeds the {limit}-byte limit");
+    String::from_utf8(buf).with_context(|| format!("{label} is not valid UTF-8"))
+}
+
 fn load_model(path: &std::path::Path) -> anyhow::Result<RankModel> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let text = read_bounded(file, MAX_MODEL_BYTES, &path.display().to_string())?;
     RankModel::from_json(&text).with_context(|| format!("loading model {}", path.display()))
 }
 
@@ -211,6 +225,24 @@ async fn serve(config: Option<PathBuf>, data_dir: Option<PathBuf>, model: Option
     running.stop().await
 }
 
+fn sanitize_md_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' => out.push(' '),
+            '|' => out.push_str("\\|"),
+            '`' => out.push('\''),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_md_text(s: &str) -> String {
+    s.chars().map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c }).filter(|c| !c.is_control()).collect()
+}
+
 fn format_rca_markdown(r: &rca::RcaResult) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -219,7 +251,7 @@ fn format_rca_markdown(r: &rca::RcaResult) -> String {
         out,
         "- **Method**: `{}`{}\n- **Anomaly time**: `{:.3}`\n- **Reference**: `{:.3} .. {:.3}`\n- **Abnormal**: `{:.3} .. {:.3}`",
         r.method.as_str(),
-        r.model.as_deref().map_or(String::new(), |m| format!(" (`{m}`)")),
+        r.model.as_deref().map_or(String::new(), |m| format!(" (`{}`)", sanitize_md_code(m))),
         r.anomaly_time,
         r.reference.0,
         r.reference.1,
@@ -230,17 +262,20 @@ fn format_rca_markdown(r: &rca::RcaResult) -> String {
         let _ = writeln!(out, "- **Skipped series**: {}", r.skipped_series);
     }
     for w in &r.warnings {
-        let _ = writeln!(out, "- **Warning**: {w}");
+        let _ = writeln!(out, "- **Warning**: {}", sanitize_md_text(w));
     }
     let _ = writeln!(out, "\n## Ranked Candidates\n\n| Rank | Service | Probability | Score | Top Signal |");
     let _ = writeln!(out, "|---:|---|---:|---:|---|");
     for c in &r.ranking {
-        let top_sig = c.signals.first().map_or("-".to_owned(), |s| format!("`{}` ({:.1}σ)", s.name, s.score.max));
+        let top_sig = c
+            .signals
+            .first()
+            .map_or("-".to_owned(), |s| format!("`{}` ({:.1}σ)", sanitize_md_code(&s.name), s.score.max));
         let _ = writeln!(
             out,
             "| {} | `{}` | {:.1}% | {:.3} | {} |",
             c.rank,
-            c.service,
+            sanitize_md_code(&c.service),
             c.probability * 100.0,
             c.score,
             top_sig
@@ -249,9 +284,9 @@ fn format_rca_markdown(r: &rca::RcaResult) -> String {
     if let Some(top) = r.ranking.first()
         && !top.reasons.is_empty()
     {
-        let _ = writeln!(out, "\n## Why `{}`\n", top.service);
+        let _ = writeln!(out, "\n## Why `{}`\n", sanitize_md_code(&top.service));
         for reason in &top.reasons {
-            let _ = writeln!(out, "- {reason}");
+            let _ = writeln!(out, "- {}", sanitize_md_text(reason));
         }
     }
     out
@@ -259,9 +294,10 @@ fn format_rca_markdown(r: &rca::RcaResult) -> String {
 
 fn analyze(input: &std::path::Path, method: &str, model: Option<PathBuf>, format: &str) -> anyhow::Result<()> {
     let text = if input.as_os_str() == "-" {
-        std::io::read_to_string(std::io::stdin())?
+        read_bounded(std::io::stdin(), MAX_ANALYZE_INPUT_BYTES, "stdin")?
     } else {
-        std::fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?
+        let file = std::fs::File::open(input).with_context(|| format!("reading {}", input.display()))?;
+        read_bounded(file, MAX_ANALYZE_INPUT_BYTES, &input.display().to_string())?
     };
     let input: RcaInput = serde_json::from_str(&text).context("parsing the analysis input")?;
     let mut cfg = RcaConfig { method: method.parse().map_err(|e: String| anyhow::anyhow!(e))?, ..RcaConfig::default() };

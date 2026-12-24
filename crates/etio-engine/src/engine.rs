@@ -305,6 +305,18 @@ impl Engine {
             return Err(RestoreError::Resolution { found: snap.resolution, expected: engine.res.as_nanos() });
         }
         snap.store.validate().map_err(RestoreError::Corrupted)?;
+        if snap.edges.len() > MAX_GRAPH_EDGES {
+            return Err(RestoreError::Corrupted(format!(
+                "snapshot edge count {} exceeds maximum {MAX_GRAPH_EDGES}",
+                snap.edges.len()
+            )));
+        }
+        if snap.entry_seen.len() > MAX_ENTRY_POINTS {
+            return Err(RestoreError::Corrupted(format!(
+                "snapshot entry point count {} exceeds maximum {MAX_ENTRY_POINTS}",
+                snap.entry_seen.len()
+            )));
+        }
         if let Some(last) = snap.store.last_window() {
             engine.aggregator.start_at(last + 1);
             // Data that was in flight when the snapshot was taken is lost: the

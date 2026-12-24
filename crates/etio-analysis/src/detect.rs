@@ -174,11 +174,28 @@ impl SeriesDetector {
     /// Whether internal detector invariants hold (used after snapshot restore).
     #[must_use]
     pub fn is_valid(&self) -> bool {
+        let ep_ok = self.episode.as_ref().is_none_or(|ep| {
+            let cap = self.cfg.freeze_max_points.saturating_add(1);
+            ep.values.len() <= cap
+                && ep.alarm_values.len() <= cap
+                && ep.values.iter().all(|v| v.is_finite())
+                && ep.alarm_values.iter().all(|v| v.is_finite())
+        });
         self.baseline.is_valid()
+            && self.spot.is_valid()
+            && ep_ok
             && self.cfg.baseline_points > 0
             && self.cfg.min_baseline > 0
             && self.cfg.rel_floor.is_finite()
             && self.cfg.rel_floor >= 0.0
+            && self.cfg.cusum_k.is_finite()
+            && self.cfg.cusum_k >= 0.0
+            && self.cfg.cusum_h.is_finite()
+            && self.cfg.cusum_h > 0.0
+            && self.cfg.cusum_clip.is_finite()
+            && self.cfg.cusum_clip > 0.0
+            && self.cfg.max_surprise.is_finite()
+            && self.cfg.max_surprise > 0.0
     }
 
     /// Number of finite values processed.

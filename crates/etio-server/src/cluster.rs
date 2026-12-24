@@ -335,6 +335,9 @@ impl Summaries for CoreService {
     }
 }
 
+/// Maximum released windows buffered between the collector and the engine under backpressure.
+const MAX_RELEASER_BACKLOG: usize = 512;
+
 /// Moves complete windows from the collector into the engine, in order.
 #[must_use]
 pub fn spawn_releaser(
@@ -347,7 +350,9 @@ pub fn spawn_releaser(
         loop {
             let stats = {
                 let mut c = lock(&collector);
-                backlog.extend(c.poll(wall_now()));
+                if backlog.len() < MAX_RELEASER_BACKLOG {
+                    backlog.extend(c.poll(wall_now()));
+                }
                 c.stats()
             };
             let m = handle.metrics();
@@ -405,7 +410,7 @@ pub fn spawn_receiver(
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
     let addr = listener.local_addr()?;
-    let mut builder = tonic::transport::Server::builder();
+    let mut builder = tonic::transport::Server::builder().tcp_nodelay(true).concurrency_limit_per_connection(64);
     if let Some(t) = tls {
         builder = builder.tls_config(t)?;
     }

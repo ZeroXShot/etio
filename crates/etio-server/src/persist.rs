@@ -11,7 +11,7 @@
 //!   ones in memory) and the feedback users give on root causes, which is
 //!   what a retrained ranking model learns from.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,44 @@ const SCHEMA_VERSION: i32 = 1;
 /// Hard ceiling on uncompressed snapshot size (512 MiB), defending against LZ4
 /// decompression bombs in tampered snapshot files.
 const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: usize = 512 << 20;
+/// Hard ceiling on compressed snapshot file size read from disk.
+const MAX_SNAPSHOT_FILE_BYTES: u64 = (512 << 20) + (1 << 20);
+
+#[cfg(unix)]
+fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(path)
+}
+
+/// Reads a snapshot file from disk, refusing non-regular files and enforcing
+/// [`MAX_SNAPSHOT_FILE_BYTES`] before buffering.
+fn read_snapshot_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let meta = file.metadata().with_context(|| format!("stating {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+        bail!("snapshot {} exceeds the {MAX_SNAPSHOT_FILE_BYTES}-byte file size limit", path.display());
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_SNAPSHOT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if (buf.len() as u64) > MAX_SNAPSHOT_FILE_BYTES {
+        bail!("snapshot {} exceeds the {MAX_SNAPSHOT_FILE_BYTES}-byte file size limit", path.display());
+    }
+    Ok(Some(buf))
+}
 
 #[cfg(unix)]
 fn restrict_file(path: &Path) {
@@ -56,7 +94,7 @@ pub fn write_snapshot(path: &Path, snap: &EngineSnapshot) -> anyhow::Result<usiz
 
     let tmp = path.with_extension("tmp");
     {
-        let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let mut f = create_restricted_file(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         restrict_file(&tmp);
         f.write_all(&buf)?;
         f.sync_all()?;
@@ -76,10 +114,8 @@ pub fn write_snapshot(path: &Path, snap: &EngineSnapshot) -> anyhow::Result<usiz
 /// # Errors
 /// Fails if the file exists but is corrupted or of an unknown version.
 pub fn read_snapshot(path: &Path) -> anyhow::Result<Option<EngineSnapshot>> {
-    let buf = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    let Some(buf) = read_snapshot_bytes(path)? else {
+        return Ok(None);
     };
     if buf.len() < 24 || &buf[..8] != MAGIC {
         bail!("{} is not an Etio snapshot", path.display());
@@ -138,7 +174,7 @@ pub struct SnapshotInfo {
 /// # Errors
 /// Fails if the file cannot be read, is corrupted, or cannot be decoded.
 pub fn inspect_snapshot(path: &Path) -> anyhow::Result<SnapshotInfo> {
-    let buf = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let buf = read_snapshot_bytes(path)?.with_context(|| format!("reading {}: file not found", path.display()))?;
     if buf.len() < 24 || &buf[..8] != MAGIC {
         bail!("{} is not an Etio snapshot", path.display());
     }
@@ -217,6 +253,8 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        restrict_file(&dir.join("etio.sqlite-wal"));
+        restrict_file(&dir.join("etio.sqlite-shm"));
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             bail!("database schema {version} is newer than this server ({SCHEMA_VERSION})");
@@ -326,7 +364,7 @@ impl Store {
              LIMIT ?4 OFFSET ?5",
         )?;
         let limit_i = i64::try_from(limit.min(500)).unwrap_or(500);
-        let offset_i = i64::try_from(offset).unwrap_or(0);
+        let offset_i = i64::try_from(offset).unwrap_or(i64::MAX);
         let rows = stmt.query_map(params![status, from_ns, to_ns, limit_i, offset_i], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -361,7 +399,7 @@ impl Store {
             "SELECT incident, root_cause, comment, recorded_at FROM feedback ORDER BY id DESC LIMIT ?1 OFFSET ?2",
         )?;
         let limit_i = i64::try_from(limit.min(1000)).unwrap_or(1000);
-        let offset_i = i64::try_from(offset).unwrap_or(0);
+        let offset_i = i64::try_from(offset).unwrap_or(i64::MAX);
         let rows = stmt.query_map(params![limit_i, offset_i], |r| {
             Ok(FeedbackRow { incident: r.get(0)?, root_cause: r.get(1)?, comment: r.get(2)?, recorded_at: r.get(3)? })
         })?;
@@ -502,5 +540,8 @@ mod tests {
         // Re-opening an existing database keeps its content and schema.
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.feedback().unwrap().len(), 1);
+        // Huge offsets must return an empty page rather than wrapping to offset 0.
+        assert!(store.feedback_page(10, usize::MAX).unwrap().is_empty());
+        assert!(store.list_incidents(None, None, None, 10, usize::MAX).unwrap().is_empty());
     }
 }

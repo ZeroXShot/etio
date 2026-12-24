@@ -401,14 +401,29 @@ impl ServerConfig {
             if w.timeout.is_zero() {
                 return Err(ConfigError::Invalid(format!("webhook `{}` timeout must be positive", w.url)));
             }
+            if w.headers.len() > 32 {
+                return Err(ConfigError::Invalid(format!("webhook `{}` defines more than 32 custom headers", w.url)));
+            }
             for (hk, hv) in &w.headers {
                 let lower = hk.to_ascii_lowercase();
+                let valid_name = axum::http::header::HeaderName::from_bytes(hk.as_bytes()).is_ok();
+                let valid_val = axum::http::header::HeaderValue::from_str(hv).is_ok();
                 if hk.is_empty()
                     || hk.len() > 128
                     || hv.len() > 1024
-                    || hk.bytes().any(|b| !b.is_ascii_graphic() || b == b':')
-                    || hv.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
-                    || matches!(lower.as_str(), "host" | "content-type" | "content-length" | "transfer-encoding")
+                    || !valid_name
+                    || !valid_val
+                    || matches!(
+                        lower.as_str(),
+                        "host"
+                            | "content-type"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "connection"
+                            | "te"
+                            | "upgrade"
+                            | "proxy-authorization"
+                    )
                     || lower.starts_with("x-etio-")
                 {
                     return Err(ConfigError::Invalid(format!("invalid or reserved webhook header `{hk}`")));
@@ -553,6 +568,15 @@ mod tests {
         let hook = "[[notify.webhooks]]\nurl = \"ftp://x\"\n";
         std::fs::write(&path, hook).unwrap();
         assert!(matches!(ServerConfig::load(Some(&path), env(&[])), Err(ConfigError::Invalid(_))));
+        for bad_hdr in [
+            "[[notify.webhooks]]\nurl = \"https://hooks.example.com\"\n[notify.webhooks.headers]\nHost = \"evil\"\n",
+            "[[notify.webhooks]]\nurl = \"https://hooks.example.com\"\n[notify.webhooks.headers]\nConnection = \"keep-alive\"\n",
+            "[[notify.webhooks]]\nurl = \"https://hooks.example.com\"\n[notify.webhooks.headers]\nX-Etio-Signature = \"fake\"\n",
+            "[[notify.webhooks]]\nurl = \"https://hooks.example.com\"\n[notify.webhooks.headers]\nX-Test = \"ok\\r\\nInjected: 1\"\n",
+        ] {
+            std::fs::write(&path, bad_hdr).unwrap();
+            assert!(matches!(ServerConfig::load(Some(&path), env(&[])), Err(ConfigError::Invalid(_))), "{bad_hdr}");
+        }
     }
 
     #[test]

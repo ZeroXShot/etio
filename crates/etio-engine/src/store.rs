@@ -581,4 +581,39 @@ mod tests {
         s.write_window(5, &[]);
         s.write_window(5, &[]);
     }
+
+    #[test]
+    fn read_all_matches_read_and_preserves_negative_zero() {
+        let mut s = store(8);
+        let a = s.get_or_create("svc", "z", SignalCategory::Errors, Fill::Zero, 0).unwrap();
+        let b = s.get_or_create("svc", "m", SignalCategory::Latency, Fill::Missing, 0).unwrap();
+        s.write_window(0, &[0.0, -0.0]);
+        s.write_window(1, &[f64::NAN, 42.5]);
+        s.write_window(2, &[3.25, f64::NAN]);
+        let all = s.read_all(0, 2);
+        for (id, got) in [(a, &all[0]), (b, &all[1])] {
+            let want = s.read(id, 0, 2);
+            assert_eq!(got.len(), want.len());
+            for (&g, &w) in got.iter().zip(&want) {
+                assert_eq!(g.is_nan(), w.is_nan());
+                if !g.is_nan() {
+                    assert_eq!(g.to_bits(), w.to_bits());
+                }
+            }
+        }
+        assert_eq!(all[1][0].to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn slot_row_rejects_corrupted_tags_and_counts() {
+        let bad_tag = SlotRow { len: 1, tags: vec![0b11], values: vec![] };
+        assert!(!bad_tag.is_valid(4));
+        let bad_tail = SlotRow { len: 1, tags: vec![0b01 | (0b10 << 2)], values: vec![] };
+        assert!(!bad_tail.is_valid(4));
+        let bad_count = SlotRow { len: 1, tags: vec![TAG_VAL], values: vec![] };
+        assert!(!bad_count.is_valid(4));
+        let ok = SlotRow { len: 2, tags: vec![TAG_ZERO | (TAG_VAL << 2)], values: vec![7.5] };
+        assert!(ok.is_valid(2));
+        assert!(!ok.is_valid(1));
+    }
 }

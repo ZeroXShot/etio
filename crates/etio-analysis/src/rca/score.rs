@@ -160,7 +160,8 @@ pub fn score_series(
     // baselines use the signed deviation (only increases rank high).
     let signed = scaling != Scaling::Robust;
     let harm = |x: f64| {
-        let z = (x - center) / scale;
+        let raw = (x - center) / scale;
+        let z = if raw.is_finite() { raw } else { raw.signum() * 1e15 };
         if signed { z } else { direction.harmful(z) }
     };
     let mut max = f64::NEG_INFINITY;

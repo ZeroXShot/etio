@@ -377,4 +377,18 @@ mod tests {
         assert_eq!(ids, vec![1, 3, 5, 9]);
         assert_eq!(a.buffered_spans(), 0);
     }
+
+    #[test]
+    fn add_iter_with_enforces_eviction_and_oversized_bounds() {
+        let mut a = TraceAssembler::new(1_000, 3, 2);
+        let spans = vec![span(1, 1), span(1, 2), span(2, 1), span(3, 1), span(4, 1), span(5, 1)];
+        let mut released = Vec::new();
+        let mut seen = 0usize;
+        a.add_iter_with(spans, 10, |_| seen += 1, |r| released.push(r.len()));
+        assert_eq!(seen, 6);
+        assert!(a.buffered_spans() <= 3);
+        assert_eq!(a.stats().oversized, 1);
+        assert_eq!(a.stats().evicted, 1);
+        assert_eq!(released, vec![2, 1]);
+    }
 }
