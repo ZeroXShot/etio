@@ -41,13 +41,13 @@ clap = { version = "4.5", features = ["derive", "env"] }
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
-prometheus-client = "0.25"
+prometheus-client = "0.26"
 crossbeam-channel = "0.5"
 flate2 = "1.1"
 zstd = "0.14"
 zeroize = "1.9"
 anyhow = "1.0"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 postcard = { version = "1.1", features = ["use-std"] }
 crc32fast = "1.4"
 lz4_flex = "0.14"
@@ -60,7 +60,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [build-dependencies]
-protox = "0.9"
+protox = "0.10"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
