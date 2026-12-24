@@ -172,11 +172,13 @@ impl DDSketch {
     }
 
     /// Adds one observation.
+    #[inline]
     pub fn add(&mut self, x: f64) {
         self.add_n(x, 1);
     }
 
     /// Adds `n` identical observations.
+    #[inline]
     pub fn add_n(&mut self, x: f64, n: u64) {
         if n == 0 || !x.is_finite() {
             return;
@@ -194,6 +196,14 @@ impl DDSketch {
             return;
         }
         let idx = self.index_of(x);
+        // Fast path: bucket already exists inside `[offset, offset + bins.len())`.
+        if idx >= self.offset {
+            let pos = (idx.wrapping_sub(self.offset)) as u32 as usize;
+            if pos < self.bins.len() {
+                self.bins[pos] += n;
+                return;
+            }
+        }
         let slot = self.slot_for(idx);
         self.bins[slot] += n;
     }
@@ -299,13 +309,34 @@ impl DDSketch {
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
         self.collapsed |= other.collapsed;
-        for (i, &c) in other.bins.iter().enumerate() {
+        let Some(first_nz) = other.bins.iter().position(|&c| c > 0) else {
+            return Ok(());
+        };
+        let last_nz = other.bins.iter().rposition(|&c| c > 0).unwrap_or(first_nz);
+        let hi_idx = other.offset.saturating_add(i32::try_from(last_nz).unwrap_or(i32::MAX));
+        let lo_idx = other.offset.saturating_add(i32::try_from(first_nz).unwrap_or(i32::MAX));
+        // Establish the final bucket window once (highest index first so low
+        // buckets collapse into the final floor directly).
+        let _ = self.slot_for(hi_idx);
+        let _ = self.slot_for(lo_idx);
+        let self_off = i64::from(self.offset);
+        let other_off = i64::from(other.offset);
+        let mut folded = 0u64;
+        for (i, &c) in other.bins[first_nz..=last_nz].iter().enumerate() {
             if c == 0 {
                 continue;
             }
-            let idx = other.offset.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-            let slot = self.slot_for(idx);
-            self.bins[slot] = self.bins[slot].saturating_add(c);
+            let idx = other_off + (first_nz + i) as i64;
+            let rel = idx - self_off;
+            if rel <= 0 {
+                folded = folded.saturating_add(c);
+            } else {
+                let slot = usize::try_from(rel).unwrap_or(0).min(self.bins.len() - 1);
+                self.bins[slot] = self.bins[slot].saturating_add(c);
+            }
+        }
+        if folded > 0 && !self.bins.is_empty() {
+            self.bins[0] = self.bins[0].saturating_add(folded);
         }
         Ok(())
     }
@@ -378,6 +409,19 @@ impl DDSketch {
         }
         let rank = (q * (self.count - 1) as f64).floor() as u64;
         if rank < self.zero_count {
+            return 0.0_f64.max(self.min);
+        }
+        // High quantiles (p95, p99) sit near the end of `bins`: scanning from
+        // the top avoids traversing hundreds of low buckets.
+        if rank >= self.count / 2 {
+            let mut seen = self.count;
+            for (i, &c) in self.bins.iter().enumerate().rev() {
+                seen = seen.saturating_sub(c);
+                if seen <= rank {
+                    let idx = self.offset.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                    return self.value_of(idx).clamp(self.min, self.max);
+                }
+            }
             return 0.0_f64.max(self.min);
         }
         let mut seen = self.zero_count;

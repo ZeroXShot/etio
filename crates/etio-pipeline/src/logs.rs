@@ -14,6 +14,7 @@
 
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 /// Placeholder for a variable token.
 pub const WILDCARD: &str = "<*>";
@@ -110,10 +111,6 @@ pub fn is_variable(token: &str) -> bool {
     bytes.len() >= 12 && bytes.iter().all(u8::is_ascii_hexdigit)
 }
 
-fn tokenize(line: &str, max: usize) -> Vec<&str> {
-    line.split_ascii_whitespace().take(max).collect()
-}
-
 impl Drain {
     /// Creates an empty miner.
     #[must_use]
@@ -163,24 +160,25 @@ impl Drain {
     /// Adds a line observed at `ts` (ns since the epoch).
     pub fn add(&mut self, line: &str, ts: i64) -> Match {
         self.tick += 1;
-        let tokens = tokenize(line, self.cfg.max_tokens);
-        let masked: Vec<&str> = tokens.iter().map(|t| if is_variable(t) { WILDCARD } else { *t }).collect();
+        // Stack-allocated token buffer: zero heap allocations for typical log lines.
+        let mut masked: SmallVec<[&str; 64]> = SmallVec::new();
+        for tok in line.split_ascii_whitespace().take(self.cfg.max_tokens) {
+            masked.push(if is_variable(tok) { WILDCARD } else { tok });
+        }
 
         let depth = self.cfg.depth;
         let max_children = self.cfg.max_children;
         let leaf = {
             let mut node = self.root.entry(masked.len()).or_default();
             for &tok in masked.iter().take(depth - 2) {
-                let key: &str = if node.children.contains_key(tok) {
-                    tok
-                } else if node.children.len() < max_children {
-                    node.children.insert(tok.into(), Node::default());
-                    tok
+                let len = node.children.len();
+                node = if node.children.contains_key(tok) {
+                    node.children.get_mut(tok).unwrap_or_else(|| unreachable!("present"))
+                } else if len < max_children {
+                    node.children.entry(tok.into()).or_default()
                 } else {
-                    node.children.entry(WILDCARD.into()).or_default();
-                    WILDCARD
+                    node.children.entry(WILDCARD.into()).or_default()
                 };
-                node = node.children.get_mut(key).unwrap_or_else(|| unreachable!("inserted above"));
             }
             node
         };
@@ -292,6 +290,10 @@ pub enum Severity {
     Error,
 }
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 impl Severity {
     /// Maps an OTLP severity number (1-24).
     #[must_use]
@@ -309,21 +311,44 @@ impl Severity {
     pub fn classify(line: &str) -> Self {
         let mut warn = false;
         for word in line.split(|c: char| !c.is_ascii_alphanumeric()) {
-            if word.len() < 4 || word.len() > 64 {
+            let len = word.len();
+            if !(4..=64).contains(&len) {
                 continue;
             }
-            let w = word.to_ascii_lowercase();
             // Exception and error class names: NullPointerException, ValueError.
-            if w.len() > 9 && (w.ends_with("exception") || w.ends_with("error")) {
+            if len > 9 && (ends_with_ignore_ascii_case(word, "exception") || ends_with_ignore_ascii_case(word, "error"))
+            {
                 return Self::Error;
             }
-            match w.as_str() {
-                "error" | "errors" | "exception" | "fail" | "failed" | "failure" | "fatal" | "panic" | "refused"
-                | "timeout" | "unavailable" | "traceback" | "crash" | "crashed" | "severe" | "critical" => {
-                    return Self::Error;
+            let is_err = match len {
+                4 => word.eq_ignore_ascii_case("fail"),
+                5 => {
+                    word.eq_ignore_ascii_case("error")
+                        || word.eq_ignore_ascii_case("fatal")
+                        || word.eq_ignore_ascii_case("panic")
+                        || word.eq_ignore_ascii_case("crash")
                 }
-                "warn" | "warning" => warn = true,
-                _ => {}
+                6 => {
+                    word.eq_ignore_ascii_case("errors")
+                        || word.eq_ignore_ascii_case("failed")
+                        || word.eq_ignore_ascii_case("severe")
+                }
+                7 => {
+                    word.eq_ignore_ascii_case("failure")
+                        || word.eq_ignore_ascii_case("refused")
+                        || word.eq_ignore_ascii_case("timeout")
+                        || word.eq_ignore_ascii_case("crashed")
+                }
+                8 => word.eq_ignore_ascii_case("critical"),
+                9 => word.eq_ignore_ascii_case("exception") || word.eq_ignore_ascii_case("traceback"),
+                11 => word.eq_ignore_ascii_case("unavailable"),
+                _ => false,
+            };
+            if is_err {
+                return Self::Error;
+            }
+            if (len == 4 && word.eq_ignore_ascii_case("warn")) || (len == 7 && word.eq_ignore_ascii_case("warning")) {
+                warn = true;
             }
         }
         if warn { Self::Warn } else { Self::Info }

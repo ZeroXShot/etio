@@ -168,9 +168,18 @@ impl EngineHandle {
     /// # Errors
     /// Returns [`Rejected::Full`] when the queue is full.
     pub fn try_ingest(&self, batch: Ingest) -> Result<(), Rejected> {
+        self.try_ingest_returning(batch).map_err(|(e, _)| e)
+    }
+
+    /// Like [`EngineHandle::try_ingest`], returning the unsent batch on failure
+    /// so callers (such as the cluster releaser) do not have to clone upfront.
+    ///
+    /// # Errors
+    /// Returns the rejection reason together with the original batch.
+    pub fn try_ingest_returning(&self, batch: Ingest) -> Result<(), (Rejected, Ingest)> {
         let r = self.ingest.try_send(batch).map_err(|e| match e {
-            TrySendError::Full(_) => Rejected::Full,
-            TrySendError::Disconnected(_) => Rejected::Stopped,
+            TrySendError::Full(b) => (Rejected::Full, b),
+            TrySendError::Disconnected(b) => (Rejected::Stopped, b),
         });
         #[allow(clippy::cast_possible_wrap)]
         self.metrics.queue_depth.set(self.ingest.len() as i64);
@@ -189,13 +198,19 @@ impl EngineHandle {
         let job: Job = Box::new(move |engine| {
             let _ = tx.send(f(engine));
         });
-        // The control channel is small and served first; waiting on it off the
-        // async runtime keeps executor threads free.
-        let control = self.control.clone();
-        tokio::task::spawn_blocking(move || control.send(Control::Run(job)))
-            .await
-            .map_err(|_| Rejected::Stopped)?
-            .map_err(|_| Rejected::Stopped)?;
+        // Fast path: send without touching the blocking threadpool when the
+        // control channel has room (virtually all queries).
+        match self.control.try_send(Control::Run(job)) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => return Err(Rejected::Stopped),
+            Err(TrySendError::Full(msg)) => {
+                let control = self.control.clone();
+                tokio::task::spawn_blocking(move || control.send(msg))
+                    .await
+                    .map_err(|_| Rejected::Stopped)?
+                    .map_err(|_| Rejected::Stopped)?;
+            }
+        }
         rx.await.map_err(|_| Rejected::Stopped)
     }
 
@@ -323,10 +338,7 @@ fn apply_telemetry(engine: &mut Engine, batch: Ingest) {
     match batch {
         Ingest::Spans(spans) => engine.ingest_spans(spans),
         Ingest::Metrics(points) => engine.ingest_metrics(&points),
-        Ingest::Logs(logs) => {
-            let entries: Vec<_> = logs.entries().collect();
-            engine.ingest_logs(&entries);
-        }
+        Ingest::Logs(logs) => engine.ingest_logs_iter(logs.entries()),
         Ingest::Summary(_) => {}
     }
 }

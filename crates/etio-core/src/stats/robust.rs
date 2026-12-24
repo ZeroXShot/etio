@@ -116,16 +116,58 @@ impl RobustSummary {
         let var = if n > 1 { v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64 } else { 0.0 };
         let min = v.iter().copied().fold(f64::INFINITY, f64::min);
         let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let q1 = quantile_in_place(&mut v, 0.25);
-        let q3 = quantile_in_place(&mut v, 0.75);
-        let median = quantile_in_place(&mut v, 0.5);
+        let (median, q1, q3) = if n >= 5 {
+            // Partition around the median first so Q1 and Q3 select on half-sized slices.
+            let mid_lo = (n - 1) / 2;
+            let median = quantile_in_place(&mut v, 0.5);
+            let q1 = quantile_in_place_at(&mut v[..=mid_lo], 0.25, n);
+            let q3 = quantile_in_place_offset(&mut v[mid_lo..], mid_lo, 0.75, n);
+            (median, q1, q3)
+        } else {
+            let q1 = quantile_in_place(&mut v, 0.25);
+            let q3 = quantile_in_place(&mut v, 0.75);
+            let median = quantile_in_place(&mut v, 0.5);
+            (median, q1, q3)
+        };
         for x in &mut v {
             *x = (*x - median).abs();
         }
         let mad = quantile_in_place(&mut v, 0.5);
         Some(Self { n, median, mad, iqr: q3 - q1, mean, std_dev: var.sqrt(), min, max })
     }
+}
 
+/// Evaluates quantile `q` of an `n`-element array whose prefix `slice` holds
+/// all elements with global rank `0..slice.len()` (already partitioned at the end).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn quantile_in_place_at(slice: &mut [f64], q: f64, n: usize) -> f64 {
+    let pos = q * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let frac = pos - lo as f64;
+    let a = select(slice, lo);
+    if frac == 0.0 || lo + 1 >= slice.len() {
+        return a;
+    }
+    let b = slice[lo + 1..].iter().copied().fold(f64::INFINITY, f64::min);
+    a + frac * (b - a)
+}
+
+/// Evaluates quantile `q` of an `n`-element array whose suffix `slice` holds
+/// all elements with global rank `offset..n` (already partitioned at `offset`).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn quantile_in_place_offset(slice: &mut [f64], offset: usize, q: f64, n: usize) -> f64 {
+    let pos = q * (n - 1) as f64;
+    let lo = (pos.floor() as usize).saturating_sub(offset);
+    let frac = pos - (lo + offset) as f64;
+    let a = select(slice, lo);
+    if frac == 0.0 || lo + 1 >= slice.len() {
+        return a;
+    }
+    let b = slice[lo + 1..].iter().copied().fold(f64::INFINITY, f64::min);
+    a + frac * (b - a)
+}
+
+impl RobustSummary {
     /// A robust estimate of the standard deviation: the larger of the scaled
     /// MAD and the scaled IQR, which keeps working when more than half of the
     /// sample is identical (MAD = 0) but the quartiles still differ.

@@ -17,7 +17,7 @@
 //! that produced them; inside the [`Aggregator`] everything is keyed by
 //! interned symbols.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use etio_core::sketch::DDSketch;
 use etio_core::{Interner, Resolution, Sym};
@@ -253,11 +253,11 @@ impl WindowSummary {
 }
 
 #[derive(Default)]
-struct Partial {
-    services: HashMap<Sym, ServiceStats>,
-    edges: HashMap<(Sym, Sym), EdgeStats>,
-    logs: HashMap<Sym, LogStats>,
-    metrics: HashMap<(Sym, Sym), MetricStats>,
+pub(crate) struct Partial {
+    pub(crate) services: HashMap<Sym, ServiceStats>,
+    pub(crate) edges: HashMap<(Sym, Sym), EdgeStats>,
+    pub(crate) logs: HashMap<Sym, LogStats>,
+    pub(crate) metrics: HashMap<(Sym, Sym), MetricStats>,
 }
 
 /// Counters of the aggregator.
@@ -274,7 +274,8 @@ pub struct AggregatorStats {
 /// Accumulates observations into open windows and seals them in order.
 pub struct Aggregator {
     resolution: Resolution,
-    open: BTreeMap<i64, Partial>,
+    /// Open windows indexed by `w - next_to_seal` for O(1) direct indexing.
+    open: VecDeque<Option<Partial>>,
     /// First window that has not been sealed yet.
     next_to_seal: Option<i64>,
     max_open_windows: i64,
@@ -288,7 +289,7 @@ impl Aggregator {
     pub fn new(resolution: Resolution, max_open_windows: usize) -> Self {
         Self {
             resolution,
-            open: BTreeMap::new(),
+            open: VecDeque::new(),
             next_to_seal: None,
             max_open_windows: i64::try_from(max_open_windows.max(1)).unwrap_or(i64::MAX),
             stats: AggregatorStats::default(),
@@ -314,6 +315,7 @@ impl Aggregator {
         }
     }
 
+    #[inline]
     fn partial(&mut self, ts: i64) -> Option<&mut Partial> {
         let w = self.resolution.window_of(etio_core::Timestamp(ts)).0;
         let floor = *self.next_to_seal.get_or_insert(w);
@@ -321,11 +323,16 @@ impl Aggregator {
             self.stats.late += 1;
             return None;
         }
-        if w.saturating_sub(floor) > self.max_open_windows {
+        let offset = w.saturating_sub(floor);
+        if offset > self.max_open_windows {
             self.stats.future += 1;
             return None;
         }
-        Some(self.open.entry(w).or_default())
+        let idx = usize::try_from(offset).ok()?;
+        if self.open.len() <= idx {
+            self.open.resize_with(idx + 1, || None);
+        }
+        Some(self.open[idx].get_or_insert_with(Partial::default))
     }
 
     /// Records an entry into a service.
@@ -382,6 +389,33 @@ impl Aggregator {
         }
     }
 
+    /// Seals every window strictly before `until`, handing the raw symbol-keyed
+    /// partial directly to `on_window` so standalone mode avoids materialising
+    /// intermediate `BTreeMap<String, ...>` summaries on every tick.
+    pub(crate) fn seal_partials_before(&mut self, until: i64, mut on_window: impl FnMut(i64, Partial)) {
+        let Some(mut w) = self.next_to_seal else { return };
+        if until <= w {
+            return;
+        }
+        if until.saturating_sub(w) > self.max_open_windows {
+            let jump_to = until.saturating_sub(self.max_open_windows);
+            let skip = usize::try_from(jump_to.saturating_sub(w)).unwrap_or(usize::MAX);
+            if skip >= self.open.len() {
+                self.open.clear();
+            } else {
+                self.open.drain(..skip);
+            }
+            w = jump_to;
+        }
+        while w < until {
+            let p = self.open.pop_front().flatten().unwrap_or_default();
+            on_window(w, p);
+            w = w.saturating_add(1);
+            self.stats.sealed += 1;
+        }
+        self.next_to_seal = Some(w);
+    }
+
     /// Seals every window strictly before `until` (including windows in which
     /// nothing happened, so consumers see a gap-free sequence).
     ///
@@ -390,23 +424,8 @@ impl Aggregator {
     /// first real tick), empty intervening windows beyond the bound are
     /// fast-forwarded instead of materialising millions of empty summaries.
     pub fn seal_before(&mut self, until: i64, interner: &Interner) -> Vec<WindowSummary> {
-        let Some(mut w) = self.next_to_seal else { return Vec::new() };
-        if until <= w {
-            return Vec::new();
-        }
-        if until.saturating_sub(w) > self.max_open_windows {
-            let jump_to = until.saturating_sub(self.max_open_windows);
-            self.open.retain(|&k, _| k >= jump_to);
-            w = jump_to;
-        }
         let mut out = Vec::new();
-        while w < until {
-            let p = self.open.remove(&w).unwrap_or_default();
-            out.push(resolve(w, p, interner));
-            w = w.saturating_add(1);
-            self.stats.sealed += 1;
-        }
-        self.next_to_seal = Some(w);
+        self.seal_partials_before(until, |w, p| out.push(resolve(w, p, interner)));
         out
     }
 }

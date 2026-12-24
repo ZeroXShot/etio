@@ -125,16 +125,10 @@ impl Gpd {
         let eps = 1e-8 / mean;
         let lower = -1.0 / ymax + eps;
         let upper = (2.0 * (mean - ymin) / (ymin * ymin)).min(1e12 / mean);
-        let mut intervals = Vec::with_capacity(2);
-        if lower < -eps {
-            intervals.push((lower, -eps, false));
-        }
-        if upper > eps {
-            intervals.push((eps, upper, true));
-        }
+        let intervals = [(lower < -eps).then_some((lower, -eps, false)), (upper > eps).then_some((eps, upper, true))];
 
         const GRID: usize = 48;
-        for (a, b, geometric) in intervals {
+        for (a, b, geometric) in intervals.into_iter().flatten() {
             let point = |i: usize| -> f64 {
                 let f = i as f64 / GRID as f64;
                 if geometric { a * (b / a).powf(f) } else { a + (b - a) * f }
@@ -461,8 +455,8 @@ impl Spot {
     fn refit(&mut self) {
         let Some(t) = self.t else { return };
         let rate = self.n_t as f64 / self.n.max(1) as f64;
-        let ys: Vec<f64> = self.peaks.iter().copied().collect();
-        self.gpd = if ys.len() >= self.cfg.min_peaks { Gpd::fit(&ys) } else { None };
+        let ys = self.peaks.make_contiguous();
+        self.gpd = if ys.len() >= self.cfg.min_peaks { Gpd::fit(ys) } else { None };
         self.z_q = match self.gpd {
             Some(g) if rate > 0.0 => {
                 let p = (self.cfg.risk / rate).min(1.0);

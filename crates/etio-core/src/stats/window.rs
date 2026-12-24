@@ -47,19 +47,36 @@ impl SortedWindow {
         }
         // Canonicalise -0.0 so that equal values have identical bits.
         let x = if x == 0.0 { 0.0 } else { x };
-        let evicted = if self.order.len() == self.capacity {
+        if self.order.len() == self.capacity {
             let old = self.order.pop_front()?;
-            let idx = self.sorted.partition_point(|v| v.total_cmp(&old).is_lt());
-            debug_assert!(idx < self.sorted.len() && self.sorted[idx].to_bits() == old.to_bits());
-            self.sorted.remove(idx);
-            Some(old)
-        } else {
-            None
-        };
+            self.order.push_back(x);
+            if x.to_bits() != old.to_bits() {
+                let old_idx = self.sorted.partition_point(|v| v.total_cmp(&old).is_lt());
+                debug_assert!(old_idx < self.sorted.len() && self.sorted[old_idx].to_bits() == old.to_bits());
+                // Single in-place shift instead of separate remove + insert.
+                if x.total_cmp(&old).is_gt() {
+                    let tail = &self.sorted[old_idx + 1..];
+                    let rel = tail.partition_point(|v| v.total_cmp(&x).is_lt());
+                    let new_idx = old_idx + rel;
+                    if rel > 0 {
+                        self.sorted.copy_within(old_idx + 1..=new_idx, old_idx);
+                    }
+                    self.sorted[new_idx] = x;
+                } else {
+                    let head = &self.sorted[..old_idx];
+                    let new_idx = head.partition_point(|v| v.total_cmp(&x).is_lt());
+                    if new_idx < old_idx {
+                        self.sorted.copy_within(new_idx..old_idx, new_idx + 1);
+                    }
+                    self.sorted[new_idx] = x;
+                }
+            }
+            return Some(old);
+        }
         let idx = self.sorted.partition_point(|v| v.total_cmp(&x).is_lt());
         self.sorted.insert(idx, x);
         self.order.push_back(x);
-        evicted
+        None
     }
 
     /// Number of values currently held.
@@ -166,7 +183,8 @@ impl SortedWindow {
         if n % 2 == 1 {
             kth_deviation(&self.sorted, m, n / 2)
         } else {
-            0.5 * (kth_deviation(&self.sorted, m, n / 2 - 1) + kth_deviation(&self.sorted, m, n / 2))
+            let (lo, hi) = kth_deviation_pair(&self.sorted, m, n / 2 - 1);
+            0.5 * (lo + hi)
         }
     }
 }
@@ -175,19 +193,16 @@ impl SortedWindow {
 fn kth_deviation(sorted: &[f64], m: f64, k: usize) -> f64 {
     let n = sorted.len();
     debug_assert!(k < n);
-    // Left sequence: m - sorted[s-1-j] (ascending in j); right: sorted[s+j] - m.
     let s = sorted.partition_point(|v| *v < m);
     let (nl, nr) = (s, n - s);
     let left = |j: usize| m - sorted[s - 1 - j];
     let right = |j: usize| sorted[s + j] - m;
 
-    // Take `i` elements from the left sequence and `need - i` from the right.
     let need = k + 1;
     let mut lo = need.saturating_sub(nr);
     let mut hi = need.min(nl);
     while lo < hi {
         let i = lo + (hi - lo) / 2;
-        // Inside the loop i < nl and need - i >= 1, so both reads are in bounds.
         if left(i) < right(need - i - 1) {
             lo = i + 1;
         } else {
@@ -198,6 +213,36 @@ fn kth_deviation(sorted: &[f64], m: f64, k: usize) -> f64 {
     let from_left = if i > 0 { left(i - 1) } else { f64::NEG_INFINITY };
     let from_right = if need > i { right(need - i - 1) } else { f64::NEG_INFINITY };
     from_left.max(from_right)
+}
+
+/// The `k`-th and `(k + 1)`-th smallest (0-based) values of `|x - m|` over a
+/// sorted slice, computed in a single partition search + binary search.
+fn kth_deviation_pair(sorted: &[f64], m: f64, k: usize) -> (f64, f64) {
+    let n = sorted.len();
+    debug_assert!(k + 1 < n);
+    let s = sorted.partition_point(|v| *v < m);
+    let (nl, nr) = (s, n - s);
+    let left = |j: usize| m - sorted[s - 1 - j];
+    let right = |j: usize| sorted[s + j] - m;
+
+    let need = k + 1;
+    let mut lo = need.saturating_sub(nr);
+    let mut hi = need.min(nl);
+    while lo < hi {
+        let i = lo + (hi - lo) / 2;
+        if left(i) < right(need - i - 1) {
+            lo = i + 1;
+        } else {
+            hi = i;
+        }
+    }
+    let i = lo;
+    let from_left = if i > 0 { left(i - 1) } else { f64::NEG_INFINITY };
+    let from_right = if need > i { right(need - i - 1) } else { f64::NEG_INFINITY };
+    let first = from_left.max(from_right);
+    let next_left = if i < nl { left(i) } else { f64::INFINITY };
+    let next_right = if need - i < nr { right(need - i) } else { f64::INFINITY };
+    (first, next_left.min(next_right))
 }
 
 #[cfg(test)]

@@ -205,11 +205,12 @@ impl SeriesDetector {
         }
     }
 
-    /// Current noise scale used to standardise residuals.
-    fn scale(&self, median: f64) -> f64 {
+    /// Current noise scale used to standardise residuals, given precomputed
+    /// unscaled MAD and IQR.
+    fn scale_from(&self, median: f64, raw_mad: f64, raw_iqr: f64) -> f64 {
         let n = self.baseline.len();
-        let mad = self.baseline.mad() * MAD_TO_SIGMA;
-        let iqr = self.baseline.iqr() * etio_core::stats::IQR_TO_SIGMA;
+        let mad = raw_mad * MAD_TO_SIGMA;
+        let iqr = raw_iqr * etio_core::stats::IQR_TO_SIGMA;
         // Sparse series (mostly one value, occasional events) have MAD = IQR
         // = 0; their standard deviation still describes their fluctuations,
         // so an ordinary event is not scored as a thousand-sigma outlier.
@@ -250,19 +251,27 @@ impl SeriesDetector {
         }
 
         let median = self.baseline.median();
-        let scale = self.scale(median);
         // A baseline that never varied has no noise scale at all: any
         // departure from its constant value is an *event*. Events enter the
         // detectors at the clip value, so one of them is not an alarm but a
         // sustained run accumulates in the CUSUM and is detected within a
         // few windows, whatever the units of the series.
-        let constant = self.baseline.std_dev() == 0.0 && self.magnitude.mean().abs() < f64::MIN_POSITIVE.sqrt()
-            || self.baseline.sorted().first() == self.baseline.sorted().last();
-        let z = if constant {
+        // Check O(1) sorted endpoints first so `std_dev()` (O(n)) is never
+        // scanned on ordinary non-constant series.
+        let sorted = self.baseline.sorted();
+        let endpoints_equal = sorted.first() == sorted.last();
+        let constant = endpoints_equal
+            || (self.magnitude.mean().abs() < f64::MIN_POSITIVE.sqrt() && self.baseline.std_dev() == 0.0);
+        let (z, degenerate) = if constant {
             let d = x - median;
-            if d == 0.0 { 0.0 } else { d.signum() * self.cfg.cusum_clip }
+            let z = if d == 0.0 { 0.0 } else { d.signum() * self.cfg.cusum_clip };
+            let degen = endpoints_equal || (self.baseline.mad() == 0.0 && self.baseline.iqr() == 0.0);
+            (z, degen)
         } else {
-            (x - median) / scale
+            let raw_mad = self.baseline.mad();
+            let raw_iqr = self.baseline.iqr();
+            let scale = self.scale_from(median, raw_mad, raw_iqr);
+            ((x - median) / scale, raw_mad == 0.0 && raw_iqr == 0.0)
         };
         let harmful = self.direction.harmful(z);
 
@@ -271,7 +280,6 @@ impl SeriesDetector {
         // parametric p-value would call any event impossible. The conformal
         // p-value calls it exactly as rare as the baseline says; only a
         // sustained run (the CUSUM) can then make the series anomalous.
-        let degenerate = self.baseline.mad() == 0.0 && self.baseline.iqr() == 0.0;
         let p = if degenerate {
             self.conformal_p(x)
         } else {

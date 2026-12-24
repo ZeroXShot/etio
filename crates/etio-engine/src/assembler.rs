@@ -42,6 +42,8 @@ pub struct TraceAssembler {
     traces: HashMap<u128, Buffer>,
     /// Deadlines, validated lazily against `Buffer::last_arrival`.
     deadlines: BinaryHeap<Reverse<(i64, u128)>>,
+    /// Recycled span buffers to avoid repeated allocator churn across millions of traces.
+    pool: Vec<Vec<Span>>,
     stats: AssemblerStats,
 }
 
@@ -56,7 +58,16 @@ impl TraceAssembler {
             buffered: 0,
             traces: HashMap::new(),
             deadlines: BinaryHeap::new(),
+            pool: Vec::new(),
             stats: AssemblerStats::default(),
+        }
+    }
+
+    #[inline]
+    fn recycle(&mut self, mut buf: Vec<Span>) {
+        if self.pool.len() < 32 && buf.capacity() <= 64 {
+            buf.clear();
+            self.pool.push(buf);
         }
     }
 
@@ -82,33 +93,62 @@ impl TraceAssembler {
     /// to be released immediately to respect the memory bounds.
     pub fn add(&mut self, span: Span, now: i64) -> Vec<Vec<Span>> {
         let mut released = Vec::new();
+        self.add_with(span, now, |spans| released.push(spans.to_vec()));
+        released
+    }
+
+    /// Like [`TraceAssembler::add`], invoking `on_release` in-place so the
+    /// hot path avoids allocating an outer `Vec` and recycles span buffers.
+    pub fn add_with(&mut self, span: Span, now: i64, mut on_release: impl FnMut(&[Span])) {
         let id = span.trace_id;
-        let buf = self.traces.entry(id).or_insert_with(|| Buffer { spans: Vec::new(), last_arrival: now });
-        let fresh = buf.spans.is_empty();
-        buf.spans.push(span);
-        buf.last_arrival = buf.last_arrival.max(now);
-        self.buffered += 1;
-        if fresh {
-            self.deadlines.push(Reverse((now.saturating_add(self.timeout), id)));
-        }
-        if buf.spans.len() >= self.max_spans_per_trace {
-            let spans = std::mem::take(&mut buf.spans);
-            self.buffered -= spans.len();
-            self.traces.remove(&id);
-            self.stats.oversized += 1;
-            released.push(spans);
+        let max_per_trace = self.max_spans_per_trace;
+        let timeout = self.timeout;
+        let oversized = match self.traces.entry(id) {
+            hashbrown::hash_map::Entry::Vacant(e) => {
+                let mut spans = self.pool.pop().unwrap_or_default();
+                spans.push(span);
+                if spans.len() >= max_per_trace {
+                    self.stats.oversized += 1;
+                    on_release(&spans);
+                    self.recycle(spans);
+                    false
+                } else {
+                    e.insert(Buffer { spans, last_arrival: now });
+                    self.buffered += 1;
+                    self.deadlines.push(Reverse((now.saturating_add(timeout), id)));
+                    false
+                }
+            }
+            hashbrown::hash_map::Entry::Occupied(mut e) => {
+                let buf = e.get_mut();
+                buf.spans.push(span);
+                buf.last_arrival = buf.last_arrival.max(now);
+                self.buffered += 1;
+                if buf.spans.len() >= max_per_trace {
+                    let (_, buf) = e.remove_entry();
+                    self.buffered -= buf.spans.len();
+                    self.stats.oversized += 1;
+                    on_release(&buf.spans);
+                    self.recycle(buf.spans);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if oversized {
             self.maybe_compact_deadlines();
         }
         while self.buffered > self.max_spans {
             match self.pop_oldest() {
                 Some(spans) => {
                     self.stats.evicted += 1;
-                    released.push(spans);
+                    on_release(&spans);
+                    self.recycle(spans);
                 }
                 None => break,
             }
         }
-        released
     }
 
     /// Rebuilds the deadline heap when stale entries accumulate (for example
@@ -135,6 +175,13 @@ impl TraceAssembler {
     /// Releases every trace that has been idle for at least the timeout.
     pub fn release_idle(&mut self, now: i64) -> Vec<Vec<Span>> {
         let mut out = Vec::new();
+        self.release_idle_with(now, |spans| out.push(spans.to_vec()));
+        out
+    }
+
+    /// Like [`TraceAssembler::release_idle`], invoking `on_release` in-place
+    /// and recycling the span buffers.
+    pub fn release_idle_with(&mut self, now: i64, mut on_release: impl FnMut(&[Span])) {
         while let Some(&Reverse((deadline, id))) = self.deadlines.peek() {
             if deadline > now {
                 break;
@@ -150,10 +197,10 @@ impl TraceAssembler {
             if let Some(buf) = self.traces.remove(&id) {
                 self.buffered -= buf.spans.len();
                 self.stats.completed += 1;
-                out.push(buf.spans);
+                on_release(&buf.spans);
+                self.recycle(buf.spans);
             }
         }
-        out
     }
 
     /// Releases everything (shutdown, end of a replay).

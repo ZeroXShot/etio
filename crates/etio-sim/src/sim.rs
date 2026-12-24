@@ -190,6 +190,10 @@ pub struct Simulation {
     topology: Topology,
     workload: Workload,
     faults: Vec<Fault>,
+    /// Indices into `faults` targeting each service (empty for healthy services).
+    faults_by_svc: Vec<Vec<usize>>,
+    /// Pre-formatted `"call {name}"` span names per target service.
+    call_names: Vec<String>,
     state: Vec<ServiceState>,
     rng: Rng,
     t: f64,
@@ -217,12 +221,15 @@ impl Simulation {
     /// Fails if the topology is invalid or a fault targets an unknown service.
     pub fn new(topology: Topology, workload: Workload, faults: Vec<Fault>, seed: u64) -> Result<Self, String> {
         topology.validate().map_err(|e| e.to_string())?;
-        for f in &faults {
-            if topology.service_index(&f.target).is_none() {
+        let mut faults_by_svc = vec![Vec::new(); topology.services.len()];
+        for (fi, f) in faults.iter().enumerate() {
+            let Some(idx) = topology.service_index(&f.target) else {
                 return Err(format!("fault targets unknown service `{}`", f.target));
-            }
+            };
+            faults_by_svc[idx].push(fi);
         }
-        let state = topology
+        let call_names: Vec<String> = topology.services.iter().map(|s| format!("call {}", s.name)).collect();
+        let state: Vec<ServiceState> = topology
             .services
             .iter()
             .map(|s| ServiceState {
@@ -240,6 +247,8 @@ impl Simulation {
             topology,
             workload,
             faults: Vec::new(),
+            faults_by_svc: vec![Vec::new(); state.len()],
+            call_names,
             state,
             rng: Rng::seed_from_u64(seed).fork("simulation"),
             t: 0.0,
@@ -256,6 +265,7 @@ impl Simulation {
         sim.t = 0.0;
         sim.next_metrics = 0.0;
         sim.faults = faults;
+        sim.faults_by_svc = faults_by_svc;
         Ok(sim)
     }
 
@@ -271,9 +281,12 @@ impl Simulation {
         &self.topology
     }
 
+    #[inline]
     fn fault_on(&self, svc: usize, t: f64) -> impl Iterator<Item = &FaultKind> {
-        let name = &self.topology.services[svc].name;
-        self.faults.iter().filter(move |f| f.active(t) && &f.target == name).map(|f| &f.kind)
+        self.faults_by_svc[svc].iter().filter_map(move |&idx| {
+            let f = &self.faults[idx];
+            f.active(t).then_some(&f.kind)
+        })
     }
 
     fn cpu_factor(&self, svc: usize, t: f64) -> f64 {
@@ -394,13 +407,15 @@ impl Simulation {
         if depth > 16 {
             return (start, true);
         }
-        let service = &self.topology.services[svc];
-        let capacity = service.capacity;
-        let operation = service.ops[op].clone();
+        let (capacity, work_ms, tail, base_error_rate, n_calls) = {
+            let service = &self.topology.services[svc];
+            let operation = &service.ops[op];
+            (service.capacity, operation.work_ms, operation.tail, operation.error_rate, operation.calls.len())
+        };
         let cpu = self.cpu_factor(svc, start);
-        let work = self.rng.lognormal_median_p99(operation.work_ms * MS, operation.tail) * cpu;
+        let work = self.rng.lognormal_median_p99(work_ms * MS, tail) * cpu;
         self.state[svc].tick_work += work;
-        let mean_work = operation.work_ms * MS * cpu;
+        let mean_work = work_ms * MS * cpu;
         let st = &self.state[svc];
         let rho = st.work_rate / capacity;
         let wait = queue_wait(rho, capacity, mean_work) + st.backlog / capacity;
@@ -408,10 +423,11 @@ impl Simulation {
         self.state[svc].requests += 1;
 
         let mut t = start + wait + work * 0.4;
-        let mut failed_child = None;
+        let mut failed_child: Option<String> = None;
         let mut group_start = t;
         let mut group_end = t;
-        for call in &operation.calls {
+        for c_idx in 0..n_calls {
+            let call = self.topology.services[svc].ops[op].calls[c_idx];
             if !self.rng.chance(call.probability) {
                 continue;
             }
@@ -423,13 +439,13 @@ impl Simulation {
                 self.call(svc, call.service, call.op, call.timeout_ms * MS, call_start, trace, span_id, depth, batch);
             group_end = group_end.max(end);
             if error && failed_child.is_none() {
-                failed_child = Some(cause);
+                failed_child = Some(cause.unwrap_or_default());
             }
             t = group_end;
         }
         t = t.max(group_end) + work * 0.6;
 
-        let own_error_rate = operation.error_rate
+        let own_error_rate = base_error_rate
             + self
                 .fault_on(svc, start)
                 .map(|k| if let FaultKind::Errors { rate } = k { *rate } else { 0.0 })
@@ -437,16 +453,16 @@ impl Simulation {
         let own_error = self.rng.chance(own_error_rate);
         let propagated = failed_child.is_some() && self.rng.chance(0.9);
         let error = own_error || propagated;
+        let op_name = self.topology.services[svc].ops[op].name.clone();
         if error {
             self.state[svc].errors += 1;
             let body = if own_error {
                 format!(
-                    "{} failed: java.lang.IllegalStateException: invariant violated for request {}",
-                    operation.name,
+                    "{op_name} failed: java.lang.IllegalStateException: invariant violated for request {}",
                     self.rng.below(1_000_000)
                 )
             } else {
-                format!("{} failed: {}", operation.name, failed_child.unwrap_or_default())
+                format!("{op_name} failed: {}", failed_child.unwrap_or_default())
             };
             batch.logs.push(SimLog { service: svc, t, error: true, body });
         } else if self.rng.chance(self.workload.log_sampling) {
@@ -454,7 +470,7 @@ impl Simulation {
                 service: svc,
                 t,
                 error: false,
-                body: format!("{} completed in {:.1} ms", operation.name, (t - start) * 1e3),
+                body: format!("{op_name} completed in {:.1} ms", (t - start) * 1e3),
             });
         }
         batch.spans.push(SimSpan {
@@ -462,7 +478,7 @@ impl Simulation {
             span_id,
             parent_id: parent,
             service: svc,
-            name: operation.name,
+            name: op_name,
             server: true,
             start,
             end: t,
@@ -486,9 +502,8 @@ impl Simulation {
         parent: u64,
         depth: usize,
         batch: &mut Batch,
-    ) -> (f64, bool, String) {
+    ) -> (f64, bool, Option<String>) {
         let client_id = self.id();
-        let target_name = self.topology.services[target].name.clone();
         let delay: f64 =
             self.fault_on(target, start).map(|k| if let FaultKind::Delay { ms } = k { *ms * MS } else { 0.0 }).sum();
         let loss: f64 =
@@ -504,9 +519,10 @@ impl Simulation {
             net += rto;
         }
 
-        let (callee_end, callee_error, cause) = if self.is_down(target, start) {
-            (start + 2.0 * MS, true, format!("connection refused by {target_name}"))
-        } else if self.topology.services[target].kind == Kind::Datastore {
+        let is_datastore = self.topology.services[target].kind == Kind::Datastore;
+        let (callee_end, callee_error, cause_kind) = if self.is_down(target, start) {
+            (start + 2.0 * MS, true, 1u8)
+        } else if is_datastore {
             let op_work = self.topology.services[target].ops[op].work_ms * MS * self.cpu_factor(target, start);
             let work = self.rng.lognormal_median_p99(op_work, 4.0);
             self.state[target].tick_work += work;
@@ -518,24 +534,32 @@ impl Simulation {
                     .map(|k| if let FaultKind::Errors { rate } = k { *rate } else { 0.0 })
                     .sum::<f64>(),
             );
-            (start + net + wait + work, failed, format!("{target_name} query failed"))
+            (start + net + wait + work, failed, 2u8)
         } else {
             let (end, error) = self.execute(target, op, start + net / 2.0, trace, client_id, depth + 1, batch);
-            (end + net / 2.0, error, format!("upstream {target_name} returned an error"))
+            (end + net / 2.0, error, 3u8)
         };
 
+        let target_name = self.topology.services[target].name.clone();
         let (end, error, cause) = if callee_end - start > timeout {
-            (start + timeout, true, format!("timeout calling {target_name} after {:.0} ms", timeout * 1e3))
+            (start + timeout, true, Some(format!("timeout calling {target_name} after {:.0} ms", timeout * 1e3)))
+        } else if callee_error {
+            let msg = match cause_kind {
+                1 => format!("connection refused by {target_name}"),
+                2 => format!("{target_name} query failed"),
+                _ => format!("upstream {target_name} returned an error"),
+            };
+            (callee_end, true, Some(msg))
         } else {
-            (callee_end, callee_error, cause)
+            (callee_end, false, None)
         };
-        let db = (self.topology.services[target].kind == Kind::Datastore).then(|| target_name.clone());
+        let db = is_datastore.then(|| target_name.clone());
         batch.spans.push(SimSpan {
             trace_id: trace,
             span_id: client_id,
             parent_id: parent,
             service: caller,
-            name: format!("call {target_name}"),
+            name: self.call_names[target].clone(),
             server: false,
             start,
             end,

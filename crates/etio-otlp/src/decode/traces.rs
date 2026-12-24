@@ -40,6 +40,40 @@ pub fn decode(
     Ok(stats)
 }
 
+/// Tiny 1-entry batch-local symbol cache: consecutive spans in one OTLP batch
+/// overwhelmingly repeat the same operation name and peer address, avoiding
+/// repeated hashing and shard lock acquisitions.
+struct SymCache<'a> {
+    op: (&'a str, Sym),
+    peer: (&'a str, Sym),
+}
+
+impl<'a> SymCache<'a> {
+    const fn new() -> Self {
+        Self { op: ("", Sym::EMPTY), peer: ("", Sym::EMPTY) }
+    }
+
+    #[inline]
+    fn intern_op(&mut self, s: &'a str, interner: &Interner) -> Sym {
+        if s == self.op.0 {
+            return self.op.1;
+        }
+        let sym = interner.intern(s);
+        self.op = (s, sym);
+        sym
+    }
+
+    #[inline]
+    fn intern_peer(&mut self, s: &'a str, interner: &Interner) -> Sym {
+        if s == self.peer.0 {
+            return self.peer.1;
+        }
+        let sym = interner.intern(s);
+        self.peer = (s, sym);
+        sym
+    }
+}
+
 fn resource_spans(
     buf: &[u8],
     interner: &Interner,
@@ -48,6 +82,7 @@ fn resource_spans(
     stats: &mut DecodeStats,
 ) -> Result<(), DecodeError> {
     let service = find_resource(buf)?.entity(interner, opts.service_namespace);
+    let mut cache = SymCache::new();
     let mut r = Reader::new(buf);
     while !r.is_empty() {
         let (field, wt) = r.key()?;
@@ -57,7 +92,7 @@ fn resource_spans(
             while !s.is_empty() {
                 let (f, w) = s.key()?;
                 if f == 2 {
-                    span(s.expect_bytes(f, w)?, service, interner, out, stats)?;
+                    span(s.expect_bytes(f, w)?, service, interner, &mut cache, out, stats)?;
                 } else {
                     s.skip(w)?;
                 }
@@ -79,10 +114,11 @@ const fn grpc_server_error(code: i64) -> bool {
     matches!(code, 2 | 4 | 12 | 13 | 14 | 15)
 }
 
-fn span(
-    buf: &[u8],
+fn span<'a>(
+    buf: &'a [u8],
     service: Sym,
     interner: &Interner,
+    cache: &mut SymCache<'a>,
     out: &mut Vec<Span>,
     stats: &mut DecodeStats,
 ) -> Result<(), DecodeError> {
@@ -93,7 +129,7 @@ fn span(
     let mut kind = 0i32;
     let (mut start, mut end) = (0u64, 0u64);
     let mut status_code = 0u64;
-    let mut peers: [Option<&str>; PEER_KEYS.len()] = [None; PEER_KEYS.len()];
+    let mut peers: [Option<&'a str>; PEER_KEYS.len()] = [None; PEER_KEYS.len()];
     // The current and the older spelling of the HTTP status; the current one wins.
     let mut http_status: Option<i64> = None;
     let mut http_status_old: Option<i64> = None;
@@ -113,14 +149,17 @@ fn span(
             8 => end = r.expect_fixed64(field, wt)?,
             9 => {
                 let (key, value) = key_value(r.expect_bytes(field, wt)?)?;
-                if let Some(i) = PEER_KEYS.iter().position(|k| *k == key) {
-                    peers[i] = any_value(value)?.as_str().filter(|s| !s.is_empty());
-                } else if key == semconv::HTTP_RESPONSE_STATUS_CODE {
-                    http_status = any_value(value)?.as_int();
-                } else if key == semconv::HTTP_STATUS_CODE {
-                    http_status_old = any_value(value)?.as_int();
-                } else if key == semconv::RPC_GRPC_STATUS_CODE {
-                    grpc_status = any_value(value)?.as_int();
+                match key {
+                    semconv::PEER_SERVICE => peers[0] = any_value(value)?.as_str().filter(|s| !s.is_empty()),
+                    semconv::DB_SYSTEM_NAME => peers[1] = any_value(value)?.as_str().filter(|s| !s.is_empty()),
+                    semconv::DB_SYSTEM => peers[2] = any_value(value)?.as_str().filter(|s| !s.is_empty()),
+                    semconv::MESSAGING_SYSTEM => peers[3] = any_value(value)?.as_str().filter(|s| !s.is_empty()),
+                    semconv::SERVER_ADDRESS => peers[4] = any_value(value)?.as_str().filter(|s| !s.is_empty()),
+                    semconv::NET_PEER_NAME => peers[5] = any_value(value)?.as_str().filter(|s| !s.is_empty()),
+                    semconv::HTTP_RESPONSE_STATUS_CODE => http_status = any_value(value)?.as_int(),
+                    semconv::HTTP_STATUS_CODE => http_status_old = any_value(value)?.as_int(),
+                    semconv::RPC_GRPC_STATUS_CODE => grpc_status = any_value(value)?.as_int(),
+                    _ => {}
                 }
             }
             15 => {
@@ -162,7 +201,7 @@ fn span(
         }
     };
     let peer = if kind.is_outbound() {
-        peers.iter().flatten().next().map_or(Sym::EMPTY, |p| interner.intern(p))
+        peers.iter().flatten().next().map_or(Sym::EMPTY, |p| cache.intern_peer(p, interner))
     } else {
         Sym::EMPTY
     };
@@ -172,7 +211,7 @@ fn span(
         span_id,
         parent_id,
         service,
-        operation: interner.intern(name),
+        operation: cache.intern_op(name, interner),
         kind,
         start: start as i64,
         end: end as i64,

@@ -119,9 +119,16 @@ pub struct Engine {
     drains: HashMap<Sym, Drain>,
     store: SeriesStore,
     incidents: IncidentManager,
-    edges: HashMap<(String, String), EdgeInfo>,
+    edges: HashMap<String, HashMap<String, EdgeInfo>>,
+    edge_count: usize,
     entry_seen: HashMap<String, i64>,
     silences: Vec<Silence>,
+    /// Reusable per-window and per-trace scratch buffers (avoid heap churn on every tick/trace).
+    val_buf: Vec<(SeriesId, f64)>,
+    row_buf: Vec<f64>,
+    obs_buf: Vec<Observation>,
+    trace_scratch: trace::TraceScratch,
+    trace_out: trace::TraceAnalysis,
     now: i64,
     started: Option<i64>,
     /// Newest telemetry timestamp seen (not persisted).
@@ -152,7 +159,7 @@ const MAX_ENTRY_POINTS: usize = 4_096;
 const MAX_SILENCES: usize = 256;
 
 /// Version of the snapshot format.
-pub const SNAPSHOT_FORMAT: u32 = 2;
+pub const SNAPSHOT_FORMAT: u32 = 3;
 
 /// The durable state of an engine: everything that takes time to learn
 /// (series history, detector baselines and tail models, incidents, the
@@ -229,8 +236,14 @@ impl Engine {
             incidents: IncidentManager::new(cfg.incident.clone(), 500),
             interner: Arc::new(Interner::with_capacity(cfg.limits.max_symbols)),
             edges: HashMap::new(),
+            edge_count: 0,
             entry_seen: HashMap::new(),
             silences: Vec::new(),
+            val_buf: Vec::new(),
+            row_buf: Vec::new(),
+            obs_buf: Vec::new(),
+            trace_scratch: trace::TraceScratch::new(),
+            trace_out: trace::TraceAnalysis::default(),
             now: i64::MIN,
             started: None,
             latest: i64::MIN,
@@ -245,8 +258,11 @@ impl Engine {
     /// Captures the durable state (see [`EngineSnapshot`]).
     #[must_use]
     pub fn snapshot(&self) -> EngineSnapshot {
-        let mut edges: Vec<(String, String, u64, i64)> =
-            self.edges.iter().map(|((a, b), e)| (a.clone(), b.clone(), e.calls, e.last_window)).collect();
+        let mut edges: Vec<(String, String, u64, i64)> = self
+            .edges
+            .iter()
+            .flat_map(|(a, m)| m.iter().map(move |(b, e)| (a.clone(), b.clone(), e.calls, e.last_window)))
+            .collect();
         edges.sort();
         let mut entry_seen: Vec<(String, i64)> = self.entry_seen.iter().map(|(k, v)| (k.clone(), *v)).collect();
         entry_seen.sort();
@@ -289,11 +305,13 @@ impl Engine {
         engine.store.set_detector_config(engine.cfg.detector.clone());
         engine.incidents = snap.incidents;
         engine.incidents.set_config(engine.cfg.incident.clone());
-        engine.edges = snap
-            .edges
-            .into_iter()
-            .map(|(a, b, calls, last_window)| ((a, b), EdgeInfo { calls, last_window }))
-            .collect();
+        engine.edges.clear();
+        engine.edge_count = 0;
+        for (a, b, calls, last_window) in snap.edges {
+            if engine.edges.entry(a).or_default().insert(b, EdgeInfo { calls, last_window }).is_none() {
+                engine.edge_count += 1;
+            }
+        }
         engine.entry_seen = snap.entry_seen.into_iter().collect();
         engine.now = snap.now;
         engine.started = snap.started;
@@ -417,25 +435,19 @@ impl Engine {
             self.mark_started(span.end);
             self.stats.spans += 1;
             let now = self.now;
-            for released in self.assembler.add(span, now) {
-                self.analyze_trace(&released);
-            }
+            let assembler = &mut self.assembler;
+            let aggregator = &mut self.aggregator;
+            let stats = &mut self.stats;
+            let trace_scratch = &mut self.trace_scratch;
+            let trace_out = &mut self.trace_out;
+            assembler.add_with(span, now, |released| {
+                analyze_trace_into(released, trace_scratch, trace_out, aggregator, stats);
+            });
         }
     }
 
     fn analyze_trace(&mut self, spans: &[Span]) {
-        let a = trace::analyze(spans);
-        self.stats.traces += 1;
-        self.stats.skew_adjusted += u64::from(a.skew_adjusted);
-        for v in &a.visits {
-            self.aggregator.add_visit(v);
-        }
-        for e in &a.edges {
-            self.aggregator.add_edge(e);
-        }
-        for o in &a.error_origins {
-            self.aggregator.add_origin(o);
-        }
+        analyze_trace_into(spans, &mut self.trace_scratch, &mut self.trace_out, &mut self.aggregator, &mut self.stats);
     }
 
     /// Ingests metric points.
@@ -510,6 +522,11 @@ impl Engine {
 
     /// Ingests log records.
     pub fn ingest_logs(&mut self, logs: &[LogEntry<'_>]) {
+        self.ingest_logs_iter(logs.iter().copied());
+    }
+
+    /// Ingests log records from an iterator without requiring an intermediate slice.
+    pub fn ingest_logs_iter<'a>(&mut self, logs: impl IntoIterator<Item = LogEntry<'a>>) {
         let horizon = duration_nanos(self.cfg.novelty_horizon);
         let warmup = duration_nanos(self.cfg.novelty_warmup);
         for l in logs {
@@ -538,15 +555,24 @@ impl Engine {
     pub fn advance(&mut self, now: i64) -> Vec<Event> {
         self.mark_started(now);
         self.now = self.now.max(now);
-        for released in self.assembler.release_idle(self.now) {
-            self.analyze_trace(&released);
+        {
+            let assembler = &mut self.assembler;
+            let aggregator = &mut self.aggregator;
+            let stats = &mut self.stats;
+            let trace_scratch = &mut self.trace_scratch;
+            let trace_out = &mut self.trace_out;
+            let cur = self.now;
+            assembler.release_idle_with(cur, |released| {
+                analyze_trace_into(released, trace_scratch, trace_out, aggregator, stats);
+            });
         }
         let watermark = self.now.saturating_sub(duration_nanos(self.cfg.lateness));
         let until = self.res.window_of(Timestamp(watermark)).0;
-        let summaries = self.aggregator.seal_before(until, &self.interner);
+        let mut sealed = Vec::new();
+        self.aggregator.seal_partials_before(until, |w, p| sealed.push((w, p)));
         let mut events = Vec::new();
-        for s in summaries {
-            events.extend(self.apply_summary(&s));
+        for (w, p) in sealed {
+            events.extend(self.apply_partial(w, p));
         }
         events
     }
@@ -557,8 +583,16 @@ impl Engine {
     pub fn advance_edge(&mut self, now: i64) -> Vec<WindowSummary> {
         self.mark_started(now);
         self.now = self.now.max(now);
-        for released in self.assembler.release_idle(self.now) {
-            self.analyze_trace(&released);
+        {
+            let assembler = &mut self.assembler;
+            let aggregator = &mut self.aggregator;
+            let stats = &mut self.stats;
+            let trace_scratch = &mut self.trace_scratch;
+            let trace_out = &mut self.trace_out;
+            let cur = self.now;
+            assembler.release_idle_with(cur, |released| {
+                analyze_trace_into(released, trace_scratch, trace_out, aggregator, stats);
+            });
         }
         let watermark = self.now.saturating_sub(duration_nanos(self.cfg.lateness));
         let until = self.res.window_of(Timestamp(watermark)).0;
@@ -580,6 +614,193 @@ impl Engine {
 
     // -- windows ------------------------------------------------------------------------
 
+    fn record_edge(&mut self, caller: &str, callee: &str, calls: u64, w: i64) {
+        if let Some(callees) = self.edges.get_mut(caller) {
+            if let Some(info) = callees.get_mut(callee) {
+                info.calls += calls;
+                info.last_window = w;
+                return;
+            }
+            if self.edge_count < MAX_GRAPH_EDGES {
+                callees.insert(callee.to_owned(), EdgeInfo { calls, last_window: w });
+                self.edge_count += 1;
+            }
+        } else if self.edge_count < MAX_GRAPH_EDGES {
+            let mut m = HashMap::new();
+            m.insert(callee.to_owned(), EdgeInfo { calls, last_window: w });
+            self.edges.insert(caller.to_owned(), m);
+            self.edge_count += 1;
+        }
+    }
+
+    fn record_entry(&mut self, svc: &str, w: i64) {
+        if let Some(last) = self.entry_seen.get_mut(svc) {
+            *last = w;
+        } else if self.entry_seen.len() < MAX_ENTRY_POINTS {
+            self.entry_seen.insert(svc.to_owned(), w);
+        }
+    }
+
+    fn maybe_prune_graph(&mut self, w: i64) {
+        if self.stats.windows.is_multiple_of(60) {
+            let mut count = 0usize;
+            self.edges.retain(|_, callees| {
+                callees.retain(|_, info| w.saturating_sub(info.last_window) <= GRAPH_TTL_WINDOWS);
+                count += callees.len();
+                !callees.is_empty()
+            });
+            self.edge_count = count;
+            self.entry_seen.retain(|_, last| w.saturating_sub(*last) <= GRAPH_TTL_WINDOWS);
+        }
+    }
+
+    /// Standalone fast path: consumes an aggregator `Partial` directly without
+    /// allocating intermediate `WindowSummary` maps or `String` keys, while
+    /// sorting by resolved name so series creation and sketch merge order are
+    /// bit-for-bit identical to [`Engine::apply_summary`].
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn apply_partial(&mut self, w: i64, p: crate::window::Partial) -> Vec<Event> {
+        if self.store.last_window().is_some_and(|last| w <= last) {
+            return Vec::new();
+        }
+        self.stats.windows += 1;
+        self.mark_started(self.res.start_of(etio_core::time::WindowIdx(w)).as_nanos());
+        self.now = self.now.max(self.res.end_of(etio_core::time::WindowIdx(w)).as_nanos());
+        if self.recovery_until.is_some_and(|until| w <= until) {
+            self.store.write_gap(w);
+            return Vec::new();
+        }
+        let res_s = self.res.as_secs_f64();
+        self.val_buf.clear();
+        let interner = Arc::clone(&self.interner);
+
+        let mut services: Vec<(Arc<str>, crate::window::ServiceStats)> =
+            p.services.into_iter().map(|(k, v)| (interner.resolve(k), v)).collect();
+        services.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (svc, st) in &services {
+            let n = st.requests as f64;
+            let q = |sk: &etio_core::sketch::DDSketch, prob: f64| {
+                if st.requests > 0 { sk.quantile(prob) / 1e6 } else { f64::NAN }
+            };
+            if let Some(id) = self.store.get_or_create(svc, "trace_requests", SignalCategory::Traffic, Fill::Zero, w) {
+                self.val_buf.push((id, n / res_s));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_error_rate", SignalCategory::Errors, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if st.requests > 0 { st.errors as f64 / n } else { f64::NAN }));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_latency_p50", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, q(&st.duration, 0.5)));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_latency_p95", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, q(&st.duration, 0.95)));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_local_p95", SignalCategory::SelfTime, Fill::Missing, w)
+            {
+                self.val_buf.push((id, q(&st.local, 0.95)));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_error_origins", SignalCategory::ErrorOrigin, Fill::Zero, w)
+            {
+                self.val_buf.push((id, st.error_origins as f64));
+            }
+            if st.roots > 0 {
+                self.record_entry(svc, w);
+            }
+        }
+
+        let mut logs: Vec<(Arc<str>, crate::window::LogStats)> =
+            p.logs.into_iter().map(|(k, v)| (interner.resolve(k), v)).collect();
+        logs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (svc, l) in &logs {
+            if let Some(id) = self.store.get_or_create(svc, "log_lines", SignalCategory::Traffic, Fill::Zero, w) {
+                self.val_buf.push((id, l.lines as f64 / res_s));
+            }
+            if let Some(id) = self.store.get_or_create(svc, "log_errors", SignalCategory::Logs, Fill::Zero, w) {
+                self.val_buf.push((id, l.errors as f64 / res_s));
+            }
+            if let Some(id) = self.store.get_or_create(svc, "log_novel_lines", SignalCategory::Logs, Fill::Zero, w) {
+                self.val_buf.push((id, l.novel as f64 / res_s));
+            }
+        }
+
+        let mut metrics: Vec<(Arc<str>, Arc<str>, crate::window::MetricStats)> =
+            p.metrics.into_iter().map(|((s, n), v)| (interner.resolve(s), interner.resolve(n), v)).collect();
+        metrics.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        for (svc, name, m) in &metrics {
+            let fill = match m.agg {
+                MetricAgg::Level | MetricAgg::StreamRate => Fill::Missing,
+                MetricAgg::Rate => Fill::Zero,
+            };
+            if let Some(id) = self.store.get_or_create(svc, name, SignalCategory::classify_metric_name(name), fill, w) {
+                self.val_buf.push((id, m.value(self.res)));
+            }
+        }
+
+        let mut edges: Vec<(Arc<str>, Arc<str>, crate::window::EdgeStats)> =
+            p.edges.into_iter().map(|((a, b), e)| (interner.resolve(a), interner.resolve(b), e)).collect();
+        edges.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut inbound: BTreeMap<Arc<str>, (u64, u64, etio_core::sketch::DDSketch)> = BTreeMap::new();
+        for (a, b, e) in edges {
+            self.record_edge(&a, &b, e.calls, w);
+            match inbound.get_mut(&b) {
+                Some(acc) => {
+                    if acc.0 > 0 {
+                        let _ = acc.2.merge(&e.duration);
+                    }
+                    acc.0 += e.calls;
+                    acc.1 += e.errors;
+                }
+                None => {
+                    inbound.insert(b, (e.calls, e.errors, e.duration));
+                }
+            }
+        }
+        self.maybe_prune_graph(w);
+        for (callee, (calls, errors, sketch)) in inbound {
+            let n = calls as f64;
+            if let Some(id) =
+                self.store.get_or_create(&callee, "inbound_requests", SignalCategory::Traffic, Fill::Zero, w)
+            {
+                self.val_buf.push((id, n / res_s));
+            }
+            if let Some(id) =
+                self.store.get_or_create(&callee, "inbound_error_rate", SignalCategory::Errors, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if calls > 0 { errors as f64 / n } else { f64::NAN }));
+            }
+            if let Some(id) =
+                self.store.get_or_create(&callee, "inbound_latency_p95", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if calls > 0 { sketch.quantile(0.95) / 1e6 } else { f64::NAN }));
+            }
+        }
+
+        self.finish_window(w)
+    }
+
+    fn finish_window(&mut self, w: i64) -> Vec<Event> {
+        let len = self.store.len();
+        self.row_buf.clear();
+        self.row_buf.resize(len, f64::NAN);
+        for &(id, v) in &self.val_buf {
+            self.row_buf[id as usize] = v;
+        }
+        self.store.write_window_into(w, &self.row_buf, &mut self.obs_buf);
+        if self.warming_up(w) {
+            return Vec::new();
+        }
+        let anomalies = self.window_anomalies(w, &self.obs_buf);
+        let actions = self.incidents.on_window(&anomalies);
+        self.run_actions(actions)
+    }
+
     /// Applies one complete window summary: records every series, runs the
     /// detectors and the incident policy. Summaries must arrive in window
     /// order. This is also the entry point of the core in distributed mode,
@@ -600,128 +821,128 @@ impl Engine {
         }
         let res_s = self.res.as_secs_f64();
 
-        // Register series first so that every value lands in one pass.
-        let mut values: Vec<(SeriesId, f64)> = Vec::new();
-        let mut put = |store: &mut SeriesStore, svc: &str, name: &str, cat: SignalCategory, fill: Fill, v: f64| {
-            if let Some(id) = store.get_or_create(svc, name, cat, fill, w) {
-                values.push((id, v));
-            }
-        };
+        self.val_buf.clear();
         #[allow(clippy::cast_precision_loss)]
         for (svc, st) in &s.services {
             let n = st.requests as f64;
-            put(&mut self.store, svc, "trace_requests", SignalCategory::Traffic, Fill::Zero, n / res_s);
             let q = |sk: &etio_core::sketch::DDSketch, p: f64| {
                 if st.requests > 0 { sk.quantile(p) / 1e6 } else { f64::NAN }
             };
-            put(
-                &mut self.store,
-                svc,
-                "trace_error_rate",
-                SignalCategory::Errors,
-                Fill::Missing,
-                if st.requests > 0 { st.errors as f64 / n } else { f64::NAN },
-            );
-            put(
-                &mut self.store,
-                svc,
-                "trace_latency_p50",
-                SignalCategory::Latency,
-                Fill::Missing,
-                q(&st.duration, 0.5),
-            );
-            put(
-                &mut self.store,
-                svc,
-                "trace_latency_p95",
-                SignalCategory::Latency,
-                Fill::Missing,
-                q(&st.duration, 0.95),
-            );
-            put(&mut self.store, svc, "trace_local_p95", SignalCategory::SelfTime, Fill::Missing, q(&st.local, 0.95));
-            put(
-                &mut self.store,
-                svc,
-                "trace_error_origins",
-                SignalCategory::ErrorOrigin,
-                Fill::Zero,
-                st.error_origins as f64,
-            );
-            if st.roots > 0 && (self.entry_seen.contains_key(svc) || self.entry_seen.len() < MAX_ENTRY_POINTS) {
-                self.entry_seen.insert(svc.clone(), w);
+            if let Some(id) = self.store.get_or_create(svc, "trace_requests", SignalCategory::Traffic, Fill::Zero, w) {
+                self.val_buf.push((id, n / res_s));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_error_rate", SignalCategory::Errors, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if st.requests > 0 { st.errors as f64 / n } else { f64::NAN }));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_latency_p50", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, q(&st.duration, 0.5)));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_latency_p95", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, q(&st.duration, 0.95)));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_local_p95", SignalCategory::SelfTime, Fill::Missing, w)
+            {
+                self.val_buf.push((id, q(&st.local, 0.95)));
+            }
+            if let Some(id) =
+                self.store.get_or_create(svc, "trace_error_origins", SignalCategory::ErrorOrigin, Fill::Zero, w)
+            {
+                self.val_buf.push((id, st.error_origins as f64));
+            }
+            if st.roots > 0 {
+                self.record_entry(svc, w);
             }
         }
         #[allow(clippy::cast_precision_loss)]
         for (svc, l) in &s.logs {
-            put(&mut self.store, svc, "log_lines", SignalCategory::Traffic, Fill::Zero, l.lines as f64 / res_s);
-            put(&mut self.store, svc, "log_errors", SignalCategory::Logs, Fill::Zero, l.errors as f64 / res_s);
-            put(&mut self.store, svc, "log_novel_lines", SignalCategory::Logs, Fill::Zero, l.novel as f64 / res_s);
+            if let Some(id) = self.store.get_or_create(svc, "log_lines", SignalCategory::Traffic, Fill::Zero, w) {
+                self.val_buf.push((id, l.lines as f64 / res_s));
+            }
+            if let Some(id) = self.store.get_or_create(svc, "log_errors", SignalCategory::Logs, Fill::Zero, w) {
+                self.val_buf.push((id, l.errors as f64 / res_s));
+            }
+            if let Some(id) = self.store.get_or_create(svc, "log_novel_lines", SignalCategory::Logs, Fill::Zero, w) {
+                self.val_buf.push((id, l.novel as f64 / res_s));
+            }
         }
         for ((svc, name), m) in &s.metrics {
             let fill = match m.agg {
                 MetricAgg::Level | MetricAgg::StreamRate => Fill::Missing,
                 MetricAgg::Rate => Fill::Zero,
             };
-            put(&mut self.store, svc, name, SignalCategory::classify_metric_name(name), fill, m.value(self.res));
+            if let Some(id) = self.store.get_or_create(svc, name, SignalCategory::classify_metric_name(name), fill, w) {
+                self.val_buf.push((id, m.value(self.res)));
+            }
         }
-        // Calls into each service as its clients saw them. These signals exist
-        // even when the callee emits nothing (it is down, or it is a datastore
-        // without tracing) and they carry network delay and loss, which the
-        // callee's own spans cannot see.
-        let mut inbound: BTreeMap<&str, (u64, u64, etio_core::sketch::DDSketch)> = BTreeMap::new();
+        enum SketchRef<'a> {
+            Borrowed(&'a etio_core::sketch::DDSketch),
+            Owned(etio_core::sketch::DDSketch),
+        }
+        impl SketchRef<'_> {
+            fn as_ref(&self) -> &etio_core::sketch::DDSketch {
+                match self {
+                    Self::Borrowed(s) => s,
+                    Self::Owned(s) => s,
+                }
+            }
+            fn merge(&mut self, other: &etio_core::sketch::DDSketch) {
+                match self {
+                    Self::Borrowed(s) => {
+                        let mut owned = (*s).clone();
+                        let _ = owned.merge(other);
+                        *self = Self::Owned(owned);
+                    }
+                    Self::Owned(s) => {
+                        let _ = s.merge(other);
+                    }
+                }
+            }
+        }
+        let mut inbound: BTreeMap<&str, (u64, u64, SketchRef<'_>)> = BTreeMap::new();
         for ((a, b), e) in &s.edges {
-            if let Some(info) = self.edges.get_mut(&(a.clone(), b.clone())) {
-                info.calls += e.calls;
-                info.last_window = w;
-            } else if self.edges.len() < MAX_GRAPH_EDGES {
-                self.edges.insert((a.clone(), b.clone()), EdgeInfo { calls: e.calls, last_window: w });
+            self.record_edge(a, b, e.calls, w);
+            match inbound.get_mut(b.as_str()) {
+                Some(acc) => {
+                    if acc.0 > 0 {
+                        acc.2.merge(&e.duration);
+                    }
+                    acc.0 += e.calls;
+                    acc.1 += e.errors;
+                }
+                None => {
+                    inbound.insert(b.as_str(), (e.calls, e.errors, SketchRef::Borrowed(&e.duration)));
+                }
             }
-            let acc = inbound.entry(b.as_str()).or_insert_with(|| (0, 0, e.duration.clone()));
-            if acc.0 > 0 {
-                let _ = acc.2.merge(&e.duration);
-            }
-            acc.0 += e.calls;
-            acc.1 += e.errors;
         }
-        // Periodically prune expired graph edges and entry points so stale
-        // high-cardinality peers cannot accumulate indefinitely.
-        if self.stats.windows.is_multiple_of(60) {
-            self.edges.retain(|_, info| w.saturating_sub(info.last_window) <= GRAPH_TTL_WINDOWS);
-            self.entry_seen.retain(|_, last| w.saturating_sub(*last) <= GRAPH_TTL_WINDOWS);
-        }
+        self.maybe_prune_graph(w);
         #[allow(clippy::cast_precision_loss)]
         for (callee, (calls, errors, sketch)) in inbound {
             let n = calls as f64;
-            put(&mut self.store, callee, "inbound_requests", SignalCategory::Traffic, Fill::Zero, n / res_s);
-            put(
-                &mut self.store,
-                callee,
-                "inbound_error_rate",
-                SignalCategory::Errors,
-                Fill::Missing,
-                if calls > 0 { errors as f64 / n } else { f64::NAN },
-            );
-            put(
-                &mut self.store,
-                callee,
-                "inbound_latency_p95",
-                SignalCategory::Latency,
-                Fill::Missing,
-                if calls > 0 { sketch.quantile(0.95) / 1e6 } else { f64::NAN },
-            );
+            if let Some(id) =
+                self.store.get_or_create(callee, "inbound_requests", SignalCategory::Traffic, Fill::Zero, w)
+            {
+                self.val_buf.push((id, n / res_s));
+            }
+            if let Some(id) =
+                self.store.get_or_create(callee, "inbound_error_rate", SignalCategory::Errors, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if calls > 0 { errors as f64 / n } else { f64::NAN }));
+            }
+            if let Some(id) =
+                self.store.get_or_create(callee, "inbound_latency_p95", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if calls > 0 { sketch.as_ref().quantile(0.95) / 1e6 } else { f64::NAN }));
+            }
         }
 
-        let mut row = vec![f64::NAN; self.store.len()];
-        for (id, v) in values {
-            row[id as usize] = v;
-        }
-        let observations = self.store.write_window(w, &row);
-        if self.warming_up(w) {
-            return Vec::new();
-        }
-        let anomalies = self.window_anomalies(w, &observations);
-        let actions = self.incidents.on_window(&anomalies);
-        self.run_actions(actions)
+        self.finish_window(w)
     }
 
     /// Whether window `w` falls in the warm-up period after the first data.
@@ -845,11 +1066,18 @@ impl Engine {
     #[must_use]
     pub fn graph(&self) -> ServiceGraph {
         let now_w = self.store.last_window().unwrap_or(0);
-        let mut edges: Vec<(&(String, String), &EdgeInfo)> =
-            self.edges.iter().filter(|(_, e)| now_w - e.last_window <= GRAPH_TTL_WINDOWS).collect();
-        edges.sort_by(|a, b| a.0.cmp(b.0));
+        let mut edges: Vec<(&str, &str, &EdgeInfo)> = self
+            .edges
+            .iter()
+            .flat_map(|(a, m)| {
+                m.iter()
+                    .filter(move |(_, e)| now_w.saturating_sub(e.last_window) <= GRAPH_TTL_WINDOWS)
+                    .map(move |(b, e)| (a.as_str(), b.as_str(), e))
+            })
+            .collect();
+        edges.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let mut g = ServiceGraph::new();
-        for ((a, b), e) in edges {
+        for (a, b, e) in edges {
             #[allow(clippy::cast_precision_loss)]
             g.add_edge(a, b, e.calls as f64);
         }
@@ -929,5 +1157,26 @@ impl Engine {
     pub fn analyze_between(&self, start: i64, end: Option<i64>) -> Result<RcaResult, RcaError> {
         let input = self.rca_input_between(start, end)?;
         rca::analyze(&input, &self.cfg.rca)
+    }
+}
+
+fn analyze_trace_into(
+    spans: &[Span],
+    scratch: &mut trace::TraceScratch,
+    out: &mut trace::TraceAnalysis,
+    aggregator: &mut Aggregator,
+    stats: &mut EngineStats,
+) {
+    trace::analyze_into(spans, scratch, out);
+    stats.traces += 1;
+    stats.skew_adjusted += u64::from(out.skew_adjusted);
+    for v in &out.visits {
+        aggregator.add_visit(v);
+    }
+    for e in &out.edges {
+        aggregator.add_edge(e);
+    }
+    for o in &out.error_origins {
+        aggregator.add_origin(o);
     }
 }

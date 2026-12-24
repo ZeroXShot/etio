@@ -23,7 +23,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -34,12 +34,12 @@ keywords = ["observability", "root-cause-analysis", "opentelemetry", "aiops", "a
 categories = ["development-tools::profiling", "science"]
 
 [workspace.dependencies]
-etio-core = { path = "crates/etio-core", version = "0.2.0" }
-etio-analysis = { path = "crates/etio-analysis", version = "0.2.0" }
-etio-pipeline = { path = "crates/etio-pipeline", version = "0.2.0" }
-etio-engine = { path = "crates/etio-engine", version = "0.2.0" }
-etio-otlp = { path = "crates/etio-otlp", version = "0.2.0" }
-etio-sim = { path = "crates/etio-sim", version = "0.2.0" }
+etio-core = { path = "crates/etio-core", version = "0.2.5" }
+etio-analysis = { path = "crates/etio-analysis", version = "0.2.5" }
+etio-pipeline = { path = "crates/etio-pipeline", version = "0.2.5" }
+etio-engine = { path = "crates/etio-engine", version = "0.2.5" }
+etio-otlp = { path = "crates/etio-otlp", version = "0.2.5" }
+etio-sim = { path = "crates/etio-sim", version = "0.2.5" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

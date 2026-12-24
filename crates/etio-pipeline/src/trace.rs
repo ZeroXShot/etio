@@ -26,7 +26,6 @@
 use etio_core::Sym;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 
 use crate::span::{Span, SpanStatus};
 
@@ -94,7 +93,57 @@ pub struct TraceAnalysis {
     pub duplicates: u32,
 }
 
-type Children = SmallVec<[u32; 4]>;
+const NONE: u32 = u32::MAX;
+const SMALL_N: usize = 32;
+const FLAG_KEEP: u8 = 1;
+const FLAG_VISITED: u8 = 2;
+
+/// Packed per-span workspace node (32 bytes = two nodes per cache line),
+/// keeping parent links, intrusive child lists, skew offsets and flags
+/// co-located in a single contiguous slice with zero per-span heap vectors.
+#[derive(Copy, Clone)]
+struct Node {
+    offset: i64,
+    parent: u32,
+    first_child: u32,
+    last_child: u32,
+    next_sibling: u32,
+    flags: u8,
+}
+
+impl Node {
+    const EMPTY: Self =
+        Self { offset: 0, parent: NONE, first_child: NONE, last_child: NONE, next_sibling: NONE, flags: FLAG_KEEP };
+
+    #[inline]
+    const fn keep(self) -> bool {
+        self.flags & FLAG_KEEP != 0
+    }
+
+    #[inline]
+    const fn visited(self) -> bool {
+        self.flags & FLAG_VISITED != 0
+    }
+}
+
+/// Reusable scratch buffers for [`analyze_into`], eliminating per-trace heap
+/// allocations across streaming trace analysis.
+#[derive(Default)]
+pub struct TraceScratch {
+    nodes: Vec<Node>,
+    index: HashMap<u64, u32>,
+    stack: Vec<u32>,
+    walk: Vec<u32>,
+    intervals: Vec<(i64, i64)>,
+}
+
+impl TraceScratch {
+    /// Creates an empty scratch workspace.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// Analyses the spans of one trace. The order of `spans` does not matter.
 #[must_use]
@@ -104,88 +153,170 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
     if n == 0 {
         return out;
     }
+    if n <= SMALL_N {
+        let mut nodes = [Node::EMPTY; SMALL_N];
+        let mut index = HashMap::new();
+        let mut stack = Vec::new();
+        let mut walk = Vec::new();
+        let mut intervals = Vec::new();
+        analyze_core(spans, &mut nodes[..n], &mut index, &mut stack, &mut walk, &mut intervals, &mut out);
+    } else {
+        let mut nodes = vec![Node::EMPTY; n];
+        let mut index = HashMap::with_capacity(n);
+        let mut stack = Vec::with_capacity(n);
+        let mut walk = Vec::with_capacity(16);
+        let mut intervals = Vec::with_capacity(16);
+        out.visits.reserve(n / 2);
+        out.edges.reserve(n / 2);
+        analyze_core(spans, &mut nodes, &mut index, &mut stack, &mut walk, &mut intervals, &mut out);
+    }
+    out
+}
 
-    // Index spans by id, ignoring duplicates.
-    let mut index: HashMap<u64, u32> = HashMap::with_capacity(n);
-    let mut keep = vec![true; n];
-    for (i, s) in spans.iter().enumerate() {
-        match index.entry(s.span_id) {
-            hashbrown::hash_map::Entry::Occupied(_) => {
-                keep[i] = false;
-                out.duplicates += 1;
+/// Analyses the spans of one trace into `out`, reusing `scratch` and `out`'s
+/// existing heap allocations.
+pub fn analyze_into(spans: &[Span], scratch: &mut TraceScratch, out: &mut TraceAnalysis) {
+    out.visits.clear();
+    out.edges.clear();
+    out.error_origins.clear();
+    out.skew_adjusted = 0;
+    out.orphans = 0;
+    out.duplicates = 0;
+    let n = spans.len();
+    if n == 0 {
+        return;
+    }
+    scratch.nodes.clear();
+    scratch.nodes.resize(n, Node::EMPTY);
+    scratch.index.clear();
+    scratch.stack.clear();
+    scratch.walk.clear();
+    scratch.intervals.clear();
+    analyze_core(
+        spans,
+        &mut scratch.nodes,
+        &mut scratch.index,
+        &mut scratch.stack,
+        &mut scratch.walk,
+        &mut scratch.intervals,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn analyze_core(
+    spans: &[Span],
+    nodes: &mut [Node],
+    index: &mut HashMap<u64, u32>,
+    stack: &mut Vec<u32>,
+    walk: &mut Vec<u32>,
+    intervals: &mut Vec<(i64, i64)>,
+    out: &mut TraceAnalysis,
+) {
+    let n = spans.len();
+
+    // Index spans by id, ignoring duplicates. For small traces (<= 16 spans),
+    // a linear scan avoids hashing into `index` altogether.
+    let use_map = n > 16;
+    if !use_map {
+        for i in 0..n {
+            let sid = spans[i].span_id;
+            for j in 0..i {
+                if nodes[j].keep() && spans[j].span_id == sid {
+                    nodes[i].flags = 0;
+                    out.duplicates += 1;
+                    break;
+                }
             }
-            hashbrown::hash_map::Entry::Vacant(e) => {
-                e.insert(idx32(i));
+        }
+    } else {
+        index.reserve(n);
+        for (i, s) in spans.iter().enumerate() {
+            match index.entry(s.span_id) {
+                hashbrown::hash_map::Entry::Occupied(_) => {
+                    nodes[i].flags = 0;
+                    out.duplicates += 1;
+                }
+                hashbrown::hash_map::Entry::Vacant(e) => {
+                    e.insert(idx32(i));
+                }
             }
         }
     }
 
-    // Parent links and children lists; spans with a missing parent become roots.
-    let mut parent: Vec<Option<u32>> = vec![None; n];
-    let mut children: Vec<Children> = vec![Children::new(); n];
-    let mut roots: Vec<u32> = Vec::new();
+    // Build parent links and intrusive singly-linked child lists preserving
+    // exact span order.
     for (i, s) in spans.iter().enumerate() {
-        if !keep[i] {
+        if !nodes[i].keep() {
             continue;
         }
         let me = idx32(i);
-        match (s.parent_id != 0).then(|| index.get(&s.parent_id).copied()).flatten() {
+        let p_opt = if s.parent_id == 0 {
+            None
+        } else if use_map {
+            index.get(&s.parent_id).copied()
+        } else {
+            (0..n).find(|&j| nodes[j].keep() && spans[j].span_id == s.parent_id).map(idx32)
+        };
+        match p_opt {
             Some(p) if p != me => {
-                parent[i] = Some(p);
-                children[p as usize].push(me);
+                nodes[i].parent = p;
+                let pu = p as usize;
+                let last = nodes[pu].last_child;
+                if last == NONE {
+                    nodes[pu].first_child = me;
+                } else {
+                    nodes[last as usize].next_sibling = me;
+                }
+                nodes[pu].last_child = me;
             }
             _ => {
                 if s.parent_id != 0 {
                     out.orphans += 1;
                 }
-                roots.push(me);
+                nodes[i].flags |= FLAG_VISITED;
+                stack.push(me);
             }
         }
     }
 
     // Top-down clock-skew offsets (pre-order; cycles cannot occur because
     // every span is visited at most once).
-    let mut offset = vec![0i64; n];
-    let mut visited = vec![false; n];
-    let mut stack: Vec<u32> = roots.clone();
-    for &r in &roots {
-        visited[r as usize] = true;
-    }
     while let Some(u) = stack.pop() {
         let u = u as usize;
         let p = &spans[u];
-        let (ps, pe) = (p.start.saturating_add(offset[u]), p.end.saturating_add(offset[u]));
-        for &c in &children[u] {
-            let c = c as usize;
-            if visited[c] {
+        let u_off = nodes[u].offset;
+        let (ps, pe) = (p.start.saturating_add(u_off), p.end.saturating_add(u_off));
+        let p_dur = p.duration();
+        let mut c_idx = nodes[u].first_child;
+        while c_idx != NONE {
+            let c = c_idx as usize;
+            c_idx = nodes[c].next_sibling;
+            if nodes[c].visited() {
                 continue;
             }
-            visited[c] = true;
+            nodes[c].flags |= FLAG_VISITED;
             let ch = &spans[c];
-            let (cs, ce) = (ch.start.saturating_add(offset[u]), ch.end.saturating_add(offset[u]));
+            let (cs, ce) = (ch.start.saturating_add(u_off), ch.end.saturating_add(u_off));
             let mut extra = 0i64;
-            if ch.service != p.service && (cs < ps || ce > pe) && ch.duration() <= p.duration() {
-                let target_start = ps.saturating_add((p.duration() - ch.duration()) / 2);
+            if ch.service != p.service && (cs < ps || ce > pe) && ch.duration() <= p_dur {
+                let target_start = ps.saturating_add((p_dur - ch.duration()) / 2);
                 extra = target_start.saturating_sub(cs);
                 out.skew_adjusted += 1;
             }
-            offset[c] = offset[u].saturating_add(extra);
+            nodes[c].offset = u_off.saturating_add(extra);
             stack.push(idx32(c));
         }
     }
-    let start = |i: usize| spans[i].start.saturating_add(offset[i]);
-    let end = |i: usize| spans[i].end.saturating_add(offset[i]);
 
     // Entry spans: roots, or spans whose parent belongs to another service.
-    let mut intervals: Vec<(i64, i64)> = Vec::new();
-    let mut walk: Vec<u32> = Vec::new();
     for i in 0..n {
-        if !keep[i] || !visited[i] {
+        if nodes[i].flags != (FLAG_KEEP | FLAG_VISITED) {
             continue;
         }
         let s = &spans[i];
-        let is_entry = parent[i].is_none_or(|p| spans[p as usize].service != s.service);
-        if !is_entry {
+        let p = nodes[i].parent;
+        if p != NONE && spans[p as usize].service == s.service {
             continue;
         }
         // Walk the service-local subtree; record the intervals spent in other
@@ -197,13 +328,12 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
             let u = u as usize;
             let us = &spans[u];
             let outbound = us.kind.is_outbound();
-            // For an outbound client span, the call is the client span itself:
-            // its duration is what the caller waited (network included) and it
-            // fails if the callee failed *or never answered*.
             let mut remote_child: Option<usize> = None;
             let mut remote_error = false;
-            for &c in &children[u] {
-                let c = c as usize;
+            let mut c_idx = nodes[u].first_child;
+            while c_idx != NONE {
+                let c = c_idx as usize;
+                c_idx = nodes[c].next_sibling;
                 let cs = &spans[c];
                 if cs.service == s.service {
                     walk.push(idx32(c));
@@ -213,13 +343,13 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
                     remote_child.get_or_insert(c);
                     remote_error |= cs.is_error();
                 } else {
-                    // Without span kinds every cross-service child is a call,
-                    // measured by the callee's span.
-                    intervals.push((start(c), end(c)));
+                    let coff = nodes[c].offset;
+                    let c_end = cs.end.saturating_add(coff);
+                    intervals.push((cs.start.saturating_add(coff), c_end));
                     out.edges.push(EdgeObservation {
                         caller: s.service,
                         callee: cs.service,
-                        end: end(c),
+                        end: c_end,
                         duration: cs.duration(),
                         error: cs.is_error(),
                         virtual_callee: false,
@@ -227,16 +357,15 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
                 }
             }
             if outbound {
-                // The callee is the service that answered, or the peer the
-                // client span names when nothing answered (a datastore without
-                // tracing, or a service that is down).
                 let callee = remote_child.map(|c| spans[c].service).or((us.peer != Sym::EMPTY).then_some(us.peer));
                 if let Some(callee) = callee {
-                    intervals.push((start(u), end(u)));
+                    let uoff = nodes[u].offset;
+                    let u_end = us.end.saturating_add(uoff);
+                    intervals.push((us.start.saturating_add(uoff), u_end));
                     out.edges.push(EdgeObservation {
                         caller: s.service,
                         callee,
-                        end: end(u),
+                        end: u_end,
                         duration: us.duration(),
                         error: us.is_error() || remote_error,
                         virtual_callee: remote_child.is_none(),
@@ -244,8 +373,9 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
                 }
             }
         }
-        let (es, ee) = (start(i), end(i));
-        let waiting = union_within(&mut intervals, es, ee);
+        let ioff = nodes[i].offset;
+        let (es, ee) = (s.start.saturating_add(ioff), s.end.saturating_add(ioff));
+        let waiting = union_within(intervals, es, ee);
         out.visits.push(ServiceVisit {
             service: s.service,
             operation: s.operation,
@@ -253,28 +383,36 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
             duration: s.duration(),
             local: (s.duration() - waiting).max(0),
             error: s.is_error(),
-            root: parent[i].is_none(),
+            root: p == NONE,
         });
     }
 
-    // Error origins: failing spans without failing children. A failing
-    // client span that nothing answered (no span of another service below
-    // it) points at the peer it names: the call failed because the callee
-    // did not respond, not because of the caller.
+    // Error origins: failing spans without failing children.
     for i in 0..n {
         let si = &spans[i];
-        if keep[i]
-            && si.status == SpanStatus::Error
-            && !children[i].iter().any(|&c| spans[c as usize].status == SpanStatus::Error)
-        {
-            let unanswered = si.kind.is_outbound()
-                && si.peer != Sym::EMPTY
-                && !children[i].iter().any(|&c| spans[c as usize].service != si.service);
+        if !nodes[i].keep() || si.status != SpanStatus::Error {
+            continue;
+        }
+        let mut child_error = false;
+        let mut has_remote_child = false;
+        let mut c_idx = nodes[i].first_child;
+        while c_idx != NONE {
+            let cs = &spans[c_idx as usize];
+            if cs.status == SpanStatus::Error {
+                child_error = true;
+                break;
+            }
+            if cs.service != si.service {
+                has_remote_child = true;
+            }
+            c_idx = nodes[c_idx as usize].next_sibling;
+        }
+        if !child_error {
+            let unanswered = si.kind.is_outbound() && si.peer != Sym::EMPTY && !has_remote_child;
             let service = if unanswered { si.peer } else { si.service };
-            out.error_origins.push(ErrorOrigin { service, end: end(i) });
+            out.error_origins.push(ErrorOrigin { service, end: si.end.saturating_add(nodes[i].offset) });
         }
     }
-    out
 }
 
 /// Total length of the union of `intervals`, clipped to `[lo, hi]`.

@@ -359,13 +359,14 @@ pub fn spawn_releaser(
             m.cluster_set("lost", stats.lost);
             m.cluster_set("deadline_releases", stats.deadline_releases);
             while let Some(w) = backlog.pop_front() {
-                match handle.try_ingest(Ingest::Summary(Box::new(w.clone()))) {
+                match handle.try_ingest_returning(Ingest::Summary(Box::new(w))) {
                     Ok(()) => {}
-                    Err(Rejected::Full) => {
-                        backlog.push_front(w);
+                    Err((Rejected::Full, Ingest::Summary(w))) => {
+                        backlog.push_front(*w);
                         break;
                     }
-                    Err(Rejected::Stopped) => return,
+                    Err((Rejected::Full, _)) => break,
+                    Err((Rejected::Stopped, _)) => return,
                 }
             }
             tokio::select! {

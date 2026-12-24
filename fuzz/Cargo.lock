@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "etio-analysis"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "etio-core",
  "serde",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "etio-core"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "etio-engine"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "etio-analysis",
  "etio-core",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "etio-otlp"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "bytes",
  "etio-core",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "etio-pipeline"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "etio-core",
  "foldhash 0.2.0",

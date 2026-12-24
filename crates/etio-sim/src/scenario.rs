@@ -1,10 +1,13 @@
 //! Scenarios with ground truth, and running them through the engine.
 
-use etio_engine::{Engine, EngineConfig, Event, LogEntry};
+use etio_core::Sym;
+use etio_engine::{Engine, EngineConfig, Event, LogEntry, MetricKind, MetricPoint};
+use etio_pipeline::logs::Severity;
+use etio_pipeline::{Span, SpanKind, SpanStatus};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::sim::{Fault, FaultKind, Simulation, Workload};
-use crate::telemetry::to_engine;
 use crate::topology::{Kind, Topology};
 
 /// A reproducible experiment: a system, a workload and faults.
@@ -167,20 +170,71 @@ impl Scenario {
         let mut engine = Engine::new(cfg).map_err(|e| e.to_string())?;
         let mut sim = Simulation::new(self.topology.clone(), self.workload.clone(), self.faults.clone(), self.seed)?;
         let interner = engine.interner().clone();
+        // Pre-intern all service, peer, operation and metric names once so the
+        // simulation loop does not contend on interner shards for every span.
+        let svc_syms: Vec<Sym> = self.topology.services.iter().map(|s| interner.intern(&s.name)).collect();
+        let mut sym_cache: HashMap<String, Sym> = HashMap::new();
+        for (i, s) in self.topology.services.iter().enumerate() {
+            sym_cache.insert(s.name.clone(), svc_syms[i]);
+            let call_name = format!("call {}", s.name);
+            let call_sym = interner.intern(&call_name);
+            sym_cache.insert(call_name, call_sym);
+            for op in &s.ops {
+                sym_cache.entry(op.name.clone()).or_insert_with(|| interner.intern(&op.name));
+            }
+        }
+        let cpu_sym = interner.intern("container.cpu.utilization");
+        let mem_sym = interner.intern("container.memory.usage");
+        #[allow(clippy::cast_possible_truncation)]
+        let ns = |t0: i64, t: f64| t0 + (t * 1e9).round() as i64;
         let t0: i64 = 1_700_000_000_000_000_000;
         let tick = 0.5;
         let mut events: Vec<(f64, Event)> = Vec::new();
+        let mut metric_buf: Vec<MetricPoint> = Vec::new();
         while sim.time() < self.duration_s {
             let batch = sim.step(tick);
-            let rec = to_engine(&batch, &self.topology, &interner, t0);
-            engine.ingest_spans(rec.spans);
-            engine.ingest_metrics(&rec.metrics);
-            let logs: Vec<LogEntry<'_>> = rec
-                .logs
-                .iter()
-                .map(|(ts, svc, body, sev)| LogEntry { ts: *ts, service: *svc, body, severity: *sev })
-                .collect();
-            engine.ingest_logs(&logs);
+            engine.ingest_spans(batch.spans.iter().map(|s| {
+                let op = sym_cache.get(&s.name).copied().unwrap_or_else(|| interner.intern(&s.name));
+                let peer =
+                    s.db.as_deref()
+                        .or(s.peer.as_deref())
+                        .map_or(Sym::EMPTY, |d| sym_cache.get(d).copied().unwrap_or_else(|| interner.intern(d)));
+                Span {
+                    trace_id: s.trace_id,
+                    span_id: s.span_id,
+                    parent_id: s.parent_id,
+                    service: svc_syms[s.service],
+                    operation: op,
+                    kind: if s.server { SpanKind::Server } else { SpanKind::Client },
+                    start: ns(t0, s.start),
+                    end: ns(t0, s.end),
+                    status: if s.error { SpanStatus::Error } else { SpanStatus::Unset },
+                    peer,
+                }
+            }));
+            metric_buf.clear();
+            for m in &batch.metrics {
+                let name = match m.name {
+                    "container.cpu.utilization" => cpu_sym,
+                    "container.memory.usage" => mem_sym,
+                    other => interner.intern(other),
+                };
+                metric_buf.push(MetricPoint {
+                    service: svc_syms[m.service],
+                    name,
+                    stream: (m.service as u64) << 8 | u64::from(m.name.len() as u8),
+                    ts: ns(t0, m.t),
+                    value: m.value,
+                    kind: MetricKind::Gauge,
+                });
+            }
+            engine.ingest_metrics(&metric_buf);
+            engine.ingest_logs_iter(batch.logs.iter().map(|l| LogEntry {
+                ts: ns(t0, l.t),
+                service: svc_syms[l.service],
+                body: &l.body,
+                severity: Some(if l.error { Severity::Error } else { Severity::Info }),
+            }));
             #[allow(clippy::cast_possible_truncation)]
             let now = t0 + (sim.time() * 1e9) as i64;
             for e in engine.advance(now) {

@@ -4,7 +4,7 @@ use etio_core::rng::Rng;
 use serde::{Deserialize, Serialize};
 
 /// A downstream call made by an operation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Call {
     /// Index of the called service.
     pub service: usize,

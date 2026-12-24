@@ -46,7 +46,9 @@ pub const MAX_SYMBOL_BYTES: usize = 4_096;
 const SHARDS: usize = 16;
 
 struct Shard {
-    table: HashTable<(u64, Sym)>,
+    /// Stores `(hash, text, sym)` directly so read lookups touch only one shard
+    /// lock and never contend on the global `strings` vector.
+    table: HashTable<(u64, Arc<str>, Sym)>,
 }
 
 /// A bounded concurrent string interner.
@@ -110,24 +112,29 @@ impl Interner {
 
     /// Looks up a string without inserting it.
     #[must_use]
+    #[inline]
     pub fn get(&self, s: &str) -> Option<Sym> {
-        let hash = self.hash(s);
+        self.get_hashed(s, self.hash(s))
+    }
+
+    #[inline]
+    fn get_hashed(&self, s: &str, hash: u64) -> Option<Sym> {
         let shard = self.shards[Self::shard(hash)].read();
-        let strings = self.strings.read();
-        shard.table.find(hash, |&(h, sym)| h == hash && &*strings[sym.index()] == s).map(|&(_, sym)| sym)
+        shard.table.find(hash, |&(h, ref text, _)| h == hash && &**text == s).map(|&(_, _, sym)| sym)
     }
 
     /// Interns a string, returning its symbol, or [`Sym::OVERFLOW`] if the
     /// interner is full or the string exceeds [`MAX_SYMBOL_BYTES`].
+    #[inline]
     pub fn intern(&self, s: &str) -> Sym {
         if s.len() > MAX_SYMBOL_BYTES {
             self.overflowed.fetch_add(1, Ordering::Relaxed);
             return Sym::OVERFLOW;
         }
-        if let Some(sym) = self.get(s) {
+        let hash = self.hash(s);
+        if let Some(sym) = self.get_hashed(s, hash) {
             return sym;
         }
-        let hash = self.hash(s);
         if let Some(sym) = self.insert_new(s, hash) {
             sym
         } else {
@@ -139,18 +146,19 @@ impl Interner {
     /// Inserts `s` under the shard write lock, re-checking for a concurrent insert.
     fn insert_new(&self, s: &str, hash: u64) -> Option<Sym> {
         let mut shard = self.shards[Self::shard(hash)].write();
-        let mut strings = self.strings.write();
-        if let Some(&(_, sym)) = shard.table.find(hash, |&(h, sym)| h == hash && &*strings[sym.index()] == s) {
+        if let Some(&(_, _, sym)) = shard.table.find(hash, |&(h, ref text, _)| h == hash && &**text == s) {
             return Some(sym);
         }
+        let mut strings = self.strings.write();
         let used = usize::try_from(self.stored_bytes.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
         if strings.len() >= self.capacity || used.saturating_add(s.len()) > self.max_bytes {
             return None;
         }
         let sym = Sym(u32::try_from(strings.len()).ok()?);
-        strings.push(Arc::from(s));
+        let arc: Arc<str> = Arc::from(s);
+        strings.push(Arc::clone(&arc));
         self.stored_bytes.fetch_add(s.len() as u64, Ordering::Relaxed);
-        shard.table.insert_unique(hash, (hash, sym), |&(h, _)| h);
+        shard.table.insert_unique(hash, (hash, arc, sym), |&(h, _, _)| h);
         Some(sym)
     }
 

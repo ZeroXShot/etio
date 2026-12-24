@@ -162,10 +162,12 @@ pub fn score_series(
     let mut max = f64::NEG_INFINITY;
     let mut peak_idx = split.abnormal_start;
     let mut harmful: Vec<f64> = Vec::with_capacity(abnormal.len());
+    let mut abn_finite: Vec<f64> = Vec::with_capacity(abnormal.len());
     for (offset, &x) in abnormal.iter().enumerate() {
         if !x.is_finite() {
             continue;
         }
+        abn_finite.push(x);
         let h = harm(x);
         harmful.push(h);
         if h > max {
@@ -173,8 +175,8 @@ pub fn score_series(
             peak_idx = split.abnormal_start + offset;
         }
     }
-    let sustained = robust::quantile(&harmful, 0.5);
-    let shift = (robust::median(abnormal) - center) / scale;
+    let sustained = robust::quantile_in_place(&mut harmful, 0.5);
+    let shift = (robust::quantile_in_place(&mut abn_finite, 0.5) - center) / scale;
 
     // Onset: the first point, from a little before t0, that starts a run of
     // `onset_persistence` harmful deviations above the threshold.
