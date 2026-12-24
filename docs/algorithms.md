@@ -30,7 +30,10 @@ A completed trace is analysed as a tree:
   with the latency and outcome *as the client measured them*. Client-side
   measurements include the network, so they capture delay and packet loss
   that the callee's own spans cannot see, and they exist even when the callee
-  is silent. They become the callee's `inbound_*` series.
+  is silent. They become the callee's `inbound_requests`, `inbound_error_rate`,
+  `inbound_latency_p50` and `inbound_latency_p95` series (reusing the same
+  per-edge `DDSketch`, keeping caller vs callee latency evidence symmetric on
+  network delay faults).
 
 ### Logs (`etio-pipeline::logs`)
 
@@ -69,8 +72,9 @@ Each series has a detector that sees one value per window.
 **Robust standardisation.** The median and MAD of a sliding baseline
 (240 windows) give `z = (x − median) / (1.4826 · MAD)`. The exact sliding
 median/MAD is maintained in `O(log n)` per update
-(`etio-core::stats::window::SortedWindow`: a sorted vector plus a
-"k-th element of two sorted arrays" search for the MAD). The scale has
+(`etio-core::stats::window::SortedWindow`: a compact circular ring plus a
+single-search "k-th element of two sorted arrays" query for the MAD, and a
+zero-allocation representation for constant-zero series). The scale has
 *relative floors* (a fraction of the median and of the series' long-run
 magnitude): an error rate that has always been 0 would otherwise give an
 infinite `z` on its first error. Sparse series whose MAD is zero use the
@@ -111,14 +115,17 @@ absorbed into "normal"; if the new level lasts longer than
 changed latency for good).
 
 **Surprise.** Detectors report `−log10 p` (capped), an additive and
-comparable measure. A service is anomalous in a window when one of its
-series has been anomalous for `confirm_windows` consecutive windows with
-enough surprise. Traffic changes count only at entry points, where they
-measure what users experience; elsewhere they are symptoms. An incident opens
-when several services are anomalous together, when one is severely
-anomalous, or when an entry point's latency, errors or traffic are: an
-entry point's internal signals (thread counts, memory) do not open
-incidents on their own.
+comparable measure; in the streaming hot path (`observe_anomalies`), exact
+tail-probability `erfc`/`log10` computation is skipped on non-anomalous
+windows while keeping detector state and every anomalous verdict bit-for-bit
+identical. A service is anomalous in a window when one of its series has
+been anomalous for `confirm_windows` consecutive windows with enough
+surprise (`min_surprise = 1.5` by default). Traffic changes count only at
+entry points, where they measure what users experience; elsewhere they are
+symptoms. An incident opens when several services are anomalous together,
+when one is severely anomalous, or when an entry point's latency, errors or
+traffic are: an entry point's internal signals (thread counts, memory) do
+not open incidents on their own.
 
 ## 3. Root-cause analysis (`etio-analysis::rca`)
 
@@ -129,17 +136,22 @@ start), and ranks services.
 ### Series scores (`rca::score`)
 
 Each series is scored against its own reference period with robust
-statistics: the peak and the sustained deviation (median of the harmful residuals) of the abnormal
-period in robust standard deviations, the onset (first sustained crossing),
-and the level shift. The scale uses the reference period only (using the
-abnormal period would let the anomaly inflate its own yardstick) with
-relative floors and a standard-deviation fallback for sparse series.
+statistics: the peak (`max`), the spike-resistant 90th-percentile deviation
+(`p90`), the sustained deviation (median of the harmful residuals) of the
+abnormal period in robust standard deviations, the onset (first sustained
+crossing), and the level shift. The scale uses the reference period only
+(using the abnormal period would let the anomaly inflate its own yardstick)
+with a `5e-3` relative floor (suppressing sub-percent runtime/heap wobble
+without muting real faults) and a standard-deviation fallback for sparse
+series.
 
 Two situations get special treatment because they are common and otherwise
 invisible:
 
 * a series whose reference period is **constant** (zero errors) scores by how
-  persistently the abnormal period deviates, not by an infinite `z`;
+  persistently the abnormal period deviates, not by an infinite `z`; its
+  `p90` ignores isolated 1–2 window blips while preserving real bursts of
+  three or more windows;
 * a series that **went silent** (it reported steadily before and stopped
   when the incident began) counts as evidence: a crashed service emits
   nothing, and "nothing" must not look healthy.
@@ -149,28 +161,31 @@ For comparison Etio also implements the published baselines faithfully:
 (mean/standard deviation), validated against the official implementations
 (see [evaluation](evaluation.md)).
 
-### Features (`rca::features`)
+### Features (`rca::features`, Feature Set v3)
 
-Series scores are summarised into 20 **scale-free** features per service:
-the peak and sustained anomaly (log-scaled), the peak relative to the
-strongest service, the rank by peak, per-category evidence (resources,
-latency, errors, traffic, logs, local time), the share of anomalous and of
-silent signals, whether and how early its anomaly started compared to other
-services, the anomaly of its callers and callees, whether its callees
-explain its own anomaly, its score in a random walk on the service graph,
-and whether it is an entry point or in the graph at all.
+Series scores are summarised into 25 **scale-free** features per service
+(24 scored by the linear ranker plus `in_graph`): the peak (`max`),
+spike-resistant `p90`, and sustained anomaly (each in log-scale, relative
+to the strongest service, and as a within-incident rank), spike-gated
+per-category evidence (`sqrt(p90 × max)` across resources, latency, errors,
+traffic, logs, and local self-time), the share of anomalous and of silent
+signals, whether and how early its anomaly started compared to other
+services, the `p90`/crash anomaly of its callers and callees, whether its
+callees explain its own anomaly, its score in a log-compressed random walk
+on the service graph (incorporating silent-crash boosts), and whether it is
+an entry point or in the graph at all.
 
 Scale-free features are what allow one model to work across systems whose
 services, metrics and magnitudes differ.
 
 ### Graph random walk (`graph::anomaly_random_walk`)
 
-A random walk with restart on the call graph, where the walker moves from a
-service to its callees in proportion to their anomaly, with restarts at
-anomalous services. It concentrates probability on anomalous services whose
-anomaly is not explained by anomalous dependencies: the classical
-MicroRCA/MonitorRank idea, used here as one feature rather than as the
-ranker.
+A random walk with restart on the call graph, where node anomaly weights
+combine log-compressed `p90` and `sustained` scores plus a boost for
+services whose series went silent (crashes). The walker moves from a service
+to its callees in proportion to their anomaly, with restarts at anomalous
+services, concentrating probability on anomalous services whose anomaly is
+not explained by anomalous dependencies.
 
 ### The ranker (`rca::model`)
 
@@ -180,13 +195,14 @@ probability that service *i* is the root cause is the softmax of its score
 of the true root cause of each incident.
 
 * Training uses exact Newton steps (the objective is convex and there are
-  only 20 parameters).
+  only 24 parameters).
 * Regularisation is a Gaussian prior centred on the **hand-set heuristic
   weights** rather than on zero (maximum a posteriori). With little data the
   model stays close to the expert prior; with more data it departs from it
   where the data says so.
-* The penalty strength is selected by nested leave-one-system-out
-  cross-validation (see [evaluation](evaluation.md)).
+* The penalty strength (`L2 = 0.1` for the bundled `etio-rank-v2.json`) is
+  selected by nested leave-one-system-out cross-validation (see
+  [evaluation](evaluation.md)), producing 24/24 causally aligned weights.
 
 The default ranker is an **ensemble**: the sum of the standardised scores of
 the learned model and of the heuristic model (a product of experts). It is
@@ -195,7 +211,7 @@ bounds the damage if the learned weights do not transfer to a new system.
 
 A linear model was chosen deliberately over gradient-boosted trees or graph
 neural networks: with ~700 labelled incidents from three systems, a
-20-parameter model is what the data can support, it transfers across
+24-parameter model is what the data can support, it transfers across
 systems, and it is exactly explainable (ADR 0004).
 
 ### Explanations (`rca::explain`)

@@ -6,17 +6,22 @@ measured, and what did not work. Everything here can be reproduced with
 
 ## Summary
 
-* On **RCAEval** (733 usable cases, three systems), the default ranker
-  reaches **0.930 Avg@5** in nested leave-one-system-out cross-validation
-  (the learned model alone 0.938, the hand-set heuristic 0.905, ranking by
-  the largest anomaly alone 0.854), with 95 % bootstrap intervals below.
+* On **RCAEval** (733 usable cases, three systems), the default ensemble
+  ranker reaches **0.951 Avg@5** in nested leave-one-system-out
+  cross-validation (the learned model `etio-rank-v2` alone **0.954**, the
+  hand-set heuristic **0.942**, ranking by the largest anomaly alone
+  **0.862**), with 95 % bootstrap intervals below.
 * Against the published baselines run on identical inputs, Etio's
-  heuristic ranker, which uses no training data, is better than or on par
-  with every baseline on every suite, with one dataset where it is worse
-  than N-Sigma (RE3-TT). The learned ranker is better on all three suites.
-* On the built-in simulator, where detection can be measured too, every
-  injected fault was detected, and the faulty service was ranked first in
-  83–96 % of first analyses and in the top three in all of them.
+  heuristic ranker—which uses no training data—is significantly better
+  than both N-Sigma and BARO on RE1 and RE2, and ahead on RE3, with no
+  dataset where it is statistically worse than N-Sigma. The learned ranker
+  is ahead on all three suites.
+* On the built-in simulator (72 scenarios, 10–100 services, 104.4 M spans),
+  every injected fault was detected (100 %), and the faulty service was
+  ranked first in **96–100 %** of first analyses (**71/72 = 98.6 %**
+  overall, 100 % on CPU, delay, errors, loss and memory leaks) and in the
+  top three in all of them, sustaining **4.2–4.3 M spans/s** on four
+  workers at **~95 MiB** peak RSS.
 * One idea that looked promising made things worse, one diagnosis of a
   failure was wrong, a first version scaled scores in a way that let
   anomalies hide themselves, and real SDK telemetry exposed three bugs the
@@ -111,29 +116,27 @@ cross-validation in the next table.
 
 | suite | Etio (heuristic) | N-Sigma | BARO | max-score | random walk | BARO (official) | N-Sigma (official) |
 |---|---|---|---|---|---|---|---|
-| RE1 (373) | **0.90** [0.88, 0.92] | 0.88 [0.85, 0.90] | 0.89 [0.86, 0.91] | 0.86 [0.84, 0.89] | 0.86 [0.84, 0.89] | 0.85 [0.82, 0.88] | 0.84 [0.81, 0.87] |
-| RE2 (270) | **0.92** [0.89, 0.94] | 0.89 [0.86, 0.91] | 0.75 [0.72, 0.78] | 0.85 [0.81, 0.88] | 0.84 [0.80, 0.87] | 0.76 [0.73, 0.79] | 0.86 [0.83, 0.89] |
-| RE3 (90) | **0.89** [0.86, 0.91] | 0.88 [0.84, 0.92] | 0.68 [0.62, 0.73] | 0.84 [0.80, 0.87] | 0.61 [0.51, 0.69] | 0.80 [0.74, 0.84] | 0.88 [0.83, 0.93] |
-| ms per case | 5–30 | 5–25 | 4–22 | 4–16 | 4–20 | 620–750 | 200–600 |
+| RE1 (373) | **0.94** [0.92, 0.95] | 0.88 [0.85, 0.90] | 0.89 [0.86, 0.91] | 0.87 [0.84, 0.89] | 0.87 [0.84, 0.89] | 0.85 [0.82, 0.88] | 0.84 [0.81, 0.87] |
+| RE2 (270) | **0.97** [0.95, 0.98] | 0.89 [0.85, 0.91] | 0.75 [0.72, 0.78] | 0.86 [0.83, 0.89] | 0.86 [0.83, 0.89] | 0.76 [0.73, 0.79] | 0.86 [0.83, 0.89] |
+| RE3 (90) | **0.90** [0.86, 0.93] | 0.88 [0.84, 0.92] | 0.68 [0.62, 0.73] | 0.84 [0.80, 0.88] | 0.61 [0.51, 0.70] | 0.80 [0.74, 0.84] | 0.88 [0.83, 0.93] |
+| ms per case | 3–32 | 3–15 | 3–14 | 3–12 | 3–13 | 620–750 | 200–600 |
 
-Top-1 accuracy (AC@1) tells the same story: 0.75 / 0.76 / 0.53 for Etio's
-heuristic against 0.69 / 0.74 / 0.66 for N-Sigma and 0.72 / 0.29 / 0.17 for
+Top-1 accuracy (AC@1) tells the same story: **0.84 / 0.91 / 0.67** for Etio's
+heuristic against 0.69 / 0.74 / 0.66 for N-Sigma and 0.72 / 0.28 / 0.17 for
 BARO. Per-dataset rows are in the output of `etio-eval run`.
 
 Paired bootstrap differences in Avg@5 (same cases, 95 % intervals):
 
 | | RE1 | RE2 | RE3 |
 |---|---|---|---|
-| Etio (heuristic) − N-Sigma | +0.021 [+0.001, +0.041] | +0.031 [+0.012, +0.051] | +0.002 [−0.042, +0.051] |
-| Etio (heuristic) − BARO | +0.013 [−0.003, +0.029] | +0.167 [+0.146, +0.190] | +0.209 [+0.169, +0.253] |
+| Etio (heuristic) − N-Sigma | +0.056 [+0.035, +0.077] | +0.083 [+0.061, +0.107] | +0.011 [−0.036, +0.058] |
+| Etio (heuristic) − BARO | +0.048 [+0.029, +0.068] | +0.220 [+0.193, +0.249] | +0.218 [+0.162, +0.276] |
 
-The untrained heuristic is significantly better than N-Sigma on RE1 and RE2
-and on par on RE3, and far better than BARO on the multi-source suites
-(BARO was designed for metrics; with logs and traces added, its AC@1 falls
-to 0.29 on RE2). It is *worse* than N-Sigma on one dataset, RE3-TT
-(−0.053 [−0.107, −0.013]); we have not established why. The learned ranker
-below does not have this weakness (0.99 on RE3-TT against 0.97 for
-N-Sigma).
+The untrained heuristic is significantly better than both N-Sigma and BARO
+on RE1 and RE2 (including +0.173 [+0.124, +0.227] over N-Sigma on RE2-TT),
+ahead on RE3 overall, and no longer statistically worse than N-Sigma on
+RE3-TT (−0.020 [−0.060, +0.020]). The learned ranker reaches 0.98 on RE3-TT
+against 0.97 for N-Sigma.
 
 ### The learned ranker (nested cross-validation)
 
@@ -146,48 +149,49 @@ is **nested leave-one-system-out**:
 * outer loop: hold out one system (all its cases, in all suites), train on
   the other two, predict the held-out one;
 * inner loop, on the training systems only: choose the regularisation
-  strength by the same leave-one-system-out procedure.
+  strength by the same leave-one-system-out procedure (`L2 = 0.1` selected
+  unanimously across all three outer folds).
 
 Every number below is therefore a prediction on a system the model never
 saw, with hyper-parameters chosen without it.
 
 | held-out system | cases | learned | heuristic | ensemble (default) | max-score |
 |---|---:|---:|---:|---:|---:|
-| Online Boutique | 243 | 0.955 | 0.924 | 0.950 | 0.897 |
-| Sock Shop | 245 | 0.983 | 0.963 | 0.976 | 0.953 |
-| Train Ticket | 245 | 0.876 | 0.827 | 0.863 | 0.713 |
-| **pooled** | 733 | **0.938** | 0.905 | 0.930 | 0.854 |
+| Online Boutique | 243 | 0.965 | 0.950 | 0.963 | 0.903 |
+| Sock Shop | 245 | 0.979 | 0.966 | 0.972 | 0.958 |
+| Train Ticket | 245 | 0.918 | 0.912 | 0.918 | 0.725 |
+| **pooled** | 733 | **0.954** | 0.942 | 0.951 | 0.862 |
 
 By suite and dataset (out-of-fold predictions, 95 % intervals):
 
 | dataset | cases | learned | heuristic | ensemble (default) | max-score |
 |---|---:|---|---|---|---|
-| RE1 | 373 | 0.925 [0.901, 0.945] | 0.900 [0.879, 0.922] | 0.917 [0.895, 0.937] | 0.864 [0.838, 0.891] |
-| RE1-OB | 123 | 0.961 [0.935, 0.982] | 0.924 [0.886, 0.956] | 0.946 [0.915, 0.972] | 0.894 [0.849, 0.937] |
-| RE1-SS | 125 | 0.995 [0.989, 1.000] | 0.979 [0.968, 0.989] | 0.987 [0.978, 0.994] | 0.974 [0.962, 0.984] |
-| RE1-TT | 125 | 0.819 [0.765, 0.870] | 0.798 [0.747, 0.843] | 0.818 [0.766, 0.864] | 0.725 [0.662, 0.778] |
-| RE2 | 270 | 0.959 [0.941, 0.976] | 0.917 [0.894, 0.940] | 0.945 [0.926, 0.964] | 0.846 [0.810, 0.879] |
-| RE2-OB | 90 | 0.980 [0.964, 0.993] | 0.949 [0.918, 0.976] | 0.973 [0.956, 0.989] | 0.933 [0.900, 0.962] |
-| RE2-SS | 90 | 0.980 [0.960, 0.996] | 0.964 [0.940, 0.984] | 0.976 [0.956, 0.991] | 0.953 [0.924, 0.978] |
-| RE2-TT | 90 | 0.916 [0.867, 0.960] | 0.838 [0.780, 0.891] | 0.887 [0.838, 0.933] | 0.651 [0.573, 0.729] |
-| RE3 | 90 | 0.929 [0.889, 0.962] | 0.887 [0.856, 0.913] | 0.936 [0.909, 0.960] | 0.838 [0.796, 0.873] |
-| RE3-OB | 30 | 0.853 [0.753, 0.947] | 0.853 [0.813, 0.893] | 0.893 [0.833, 0.947] | 0.800 [0.740, 0.853] |
-| RE3-SS | 30 | 0.940 [0.900, 0.973] | 0.893 [0.833, 0.947] | 0.933 [0.893, 0.967] | 0.860 [0.780, 0.933] |
-| RE3-TT | 30 | 0.993 [0.980, 1.000] | 0.913 [0.860, 0.953] | 0.980 [0.960, 1.000] | 0.853 [0.793, 0.907] |
+| RE1 | 373 | 0.942 [0.923, 0.959] | 0.935 [0.916, 0.953] | 0.942 [0.923, 0.958] | 0.869 [0.842, 0.893] |
+| RE1-OB | 123 | 0.963 [0.933, 0.985] | 0.943 [0.909, 0.974] | 0.959 [0.932, 0.982] | 0.907 [0.865, 0.946] |
+| RE1-SS | 125 | 0.992 [0.984, 0.997] | 0.987 [0.979, 0.995] | 0.990 [0.982, 0.997] | 0.978 [0.966, 0.987] |
+| RE1-TT | 125 | 0.872 [0.827, 0.915] | 0.875 [0.830, 0.917] | 0.877 [0.830, 0.917] | 0.722 [0.664, 0.773] |
+| RE2 | 270 | 0.975 [0.961, 0.987] | 0.968 [0.953, 0.981] | 0.972 [0.958, 0.984] | 0.860 [0.825, 0.890] |
+| RE2-OB | 90 | 0.982 [0.962, 0.998] | 0.980 [0.962, 0.996] | 0.982 [0.967, 0.996] | 0.931 [0.900, 0.960] |
+| RE2-SS | 90 | 0.980 [0.958, 0.998] | 0.973 [0.949, 0.991] | 0.976 [0.953, 0.996] | 0.962 [0.933, 0.984] |
+| RE2-TT | 90 | 0.962 [0.924, 0.991] | 0.951 [0.913, 0.982] | 0.958 [0.922, 0.987] | 0.687 [0.609, 0.762] |
+| RE3 | 90 | 0.942 [0.916, 0.967] | 0.896 [0.856, 0.931] | 0.927 [0.896, 0.956] | 0.840 [0.798, 0.876] |
+| RE3-OB | 30 | 0.927 [0.873, 0.973] | 0.887 [0.820, 0.947] | 0.920 [0.860, 0.973] | 0.800 [0.740, 0.853] |
+| RE3-SS | 30 | 0.920 [0.867, 0.967] | 0.853 [0.760, 0.933] | 0.887 [0.813, 0.947] | 0.867 [0.787, 0.940] |
+| RE3-TT | 30 | 0.980 [0.960, 1.000] | 0.947 [0.913, 0.973] | 0.973 [0.947, 0.993] | 0.853 [0.793, 0.907] |
 
-The learned model improves on the heuristic on every system (+0.03 pooled),
-most on Train Ticket, the largest and hardest system. The default is the
-ensemble of both, which gives up 0.008 in cross-validation for robustness on
-systems unlike the three in the benchmark.
+The learned model improves on the heuristic on every system (+0.012 pooled,
+all 24/24 weights causally aligned). The default is the ensemble of both,
+which gives up 0.003 in cross-validation for robustness on systems unlike
+the three in the benchmark.
 
-**Train Ticket is the weak spot** (0.82 on RE1-TT). With 64 services,
-metrics only, and many services that react to any fault (the gateway, the
-order and travel services), the cause is often second or third. Traces help
-(RE2-TT: 0.92).
+**Train Ticket remains the hardest system**, though Feature Set v3
+(spike-resistant `p90`, `rel_floor = 5e-3`, spike-gated category features)
+raised RE1-TT from 0.819 to **0.872** (metrics only, 64 services) and
+RE2-TT from 0.916 to **0.962** (with traces and logs).
 
 ### In-sample caution
 
-The **bundled model** (`crates/etio-analysis/models/etio-rank-v1.json`) is
+The **bundled model** (`crates/etio-analysis/models/etio-rank-v2.json`) is
 trained on all 733 cases, the right choice for users, whose systems are not
 in the benchmark. Its scores on RCAEval are in-sample and must not be
 reported as results. `etio-eval run` therefore scores with the heuristic
@@ -205,21 +209,23 @@ loss, error bursts, memory leaks and crashes.
 
 `etio sim bench` runs random scenarios through the full streaming engine
 (1 s windows): 15 minutes of normal traffic, then a 5-minute fault on a
-random service. 72 scenarios, 24 per system size, fault kinds stratified:
+random service. 72 scenarios, 24 per system size, fault kinds stratified
+(104.4 M spans total):
 
 | services | scenarios | detected | median delay | AC@1 (first analysis) | AC@3 (first analysis) | AC@1 (final analysis) | false incidents |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 10 | 24 | 100 % | 7 s | 96 % | 100 % | 96 % | 0 |
-| 30 | 24 | 100 % | 9 s | 88 % | 100 % | 88 % | 1 |
-| 100 | 24 | 100 % | 9 s | 83 % | 100 % | 96 % | 2 |
+| 10 | 24 | 100 % | 7 s | 100 % | 100 % | 100 % | 0 |
+| 30 | 24 | 100 % | 9 s | 100 % | 100 % | 100 % | 0 |
+| 100 | 24 | 100 % | 9 s | 96 % | 100 % | 96 % | 2 |
 
-By fault kind, first-analysis AC@1 is 100 % for CPU, errors and memory
-leaks, 92 % for crashes, 83 % for packet loss and 58 % for network delay.
-A delay added in front of a service is seen first by its callers, and until
-the client-side edge latency accumulates evidence, the callee and its
-callers look alike; the final analysis gets 75 %. The 3 false incidents
-occurred in 18 hours of fault-free traffic (the 15-minute lead-in of each
-scenario).
+By fault kind, first-analysis and final-analysis AC@1 are **100 %** for
+CPU, network delay (up from 58 % in 0.1.0 after adding `inbound_latency_p50`
+and Feature Set v3), errors, packet loss (up from 83 %) and memory leaks,
+and **92 %** for crashes (100 % AC@3 across every fault kind). Raising the
+default `min_surprise` from 1.0 to 1.5 cut false incidents to **2** across
+18 hours of fault-free traffic (the 15-minute lead-in of each scenario).
+On 4 workers, the full 72-scenario suite completes in ~24.5 s (4.2–4.3 M
+spans/s, ~95 MiB peak RSS).
 
 The simulator is ours, so these numbers show that the pieces work together
 at scale, not how Etio compares with other tools; that is what RCAEval is

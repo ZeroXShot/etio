@@ -3,11 +3,14 @@
 ## Running
 
 ```sh
-etio serve                         # defaults: OTLP on :4317/:4318, API and UI on :7070
-etio serve --config etio.toml      # or ETIO_CONFIG=etio.toml
-etio config default > etio.toml    # every setting, with its default
-etio config check etio.toml        # validate without starting
-etio health                        # readiness probe (exit status), for containers
+etio serve                                  # defaults: OTLP on :4317/:4318, API and UI on :7070
+etio serve --config etio.toml               # or ETIO_CONFIG=etio.toml
+etio config default > etio.toml             # every setting, with its default
+etio config check etio.toml                 # validate without starting
+etio health                                 # readiness probe (exit status), for containers
+etio analyze input.json --format markdown   # offline RCA report (json or markdown)
+etio snapshot inspect /var/lib/etio/engine.snapshot
+etio feedback export --data-dir /var/lib/etio --format jsonl
 ```
 
 Point any OpenTelemetry SDK or Collector at the OTLP endpoints (gRPC or
@@ -45,6 +48,7 @@ variables, then command-line flags. Every key has an environment form:
 | `engine.trace_timeout` | `8s` | idle time after which a trace is complete |
 | `engine.retention` | `2h` | in-memory history per series (analysis look-back) |
 | `engine.incident.min_services` | `2` | services anomalous together to open an incident |
+| `engine.incident.min_surprise` | `1.5` | minimum per-series surprise (`-log10 p`) to count as anomalous |
 | `engine.incident.severe_surprise` | `8` | a single service this surprising opens one alone |
 | `engine.incident.confirm_windows` | `3` | consecutive anomalous windows to confirm a series |
 | `engine.incident.warmup` | detector calibration (~25 min at 10 s) | no incidents before this much data |
@@ -70,15 +74,30 @@ resolution` points per series).
 ## Sizing
 
 * **CPU.** Decoding is parallel; the engine thread is the ceiling (see
-  `etio sim bench` for your hardware and topology; one engine thread
-  sustains more than half a million spans per second). `etio_tick_seconds` shows how
-  close the engine is to saturation.
-* **Memory** is dominated by the series store: `series × retention /
-  resolution × 8` bytes plus detector state, about 10 KiB per series at the
-  defaults. A 100-service system with 20 series per service needs roughly
-  20–40 MiB. Span buffers are bounded by `engine.limits`.
-* **Disk.** Snapshots are about the size of the series store after lz4
-  compression; SQLite grows with incidents (a few KiB each).
+  `etio sim bench` for your hardware and topology; the 4-worker scale
+  benchmark sustains 4.2–4.3 M spans/s running simulator + engine per worker,
+  i.e. >1 M spans/s per thread). `etio_tick_seconds` shows how close the
+  engine is to saturation.
+* **Memory** is dominated by the series store and sliding baselines.
+  Window-major rows use 2-bit zero/NaN elision and constant-zero baselines
+  allocate zero heap memory, keeping typical per-series overhead around
+  4–6 KiB at the defaults. A 100-service system with 15–20 series per
+  service needs roughly 15–25 MiB (the 4-worker 100-service scale benchmark
+  peaks at ~95 MiB RSS). Span buffers are bounded by `engine.limits`.
+* **Disk.** Snapshots (format 3) are compact LZ4-compressed postcard dumps;
+  SQLite grows with incidents (a few KiB each).
+
+## Operational API
+
+Beyond reading `/api/v1/status`, `/api/v1/services`, `/api/v1/graph`,
+`/api/v1/series`, and `/api/v1/events` (SSE), the API provides operational
+endpoints for incident workflows:
+
+* **Incident history & filtering:** `GET /api/v1/incidents?status=open|resolved&service=NAME&from=S&to=S&limit=50&offset=0` merges in-memory incidents with persisted SQLite history.
+* **On-demand reanalysis:** `POST /api/v1/incidents/{id}/reanalyze` with `{"method": "etio" | "max_score" | "baro" | "nsigma" | "random_walk"}` re-scores an incident across ranking methods.
+* **Maintenance silences:** `GET /api/v1/silences`, `POST /api/v1/silences` (`{"service", "duration_s", "reason"}`, up to 7 days), and `DELETE /api/v1/silences/{id}` temporarily mute planned maintenance without restarting the server.
+* **Operator feedback:** `POST /api/v1/incidents/{id}/feedback`, `GET /api/v1/incidents/{id}/feedback`, and `GET /api/v1/feedback?limit=100&offset=0` record and query confirmed root causes (also exportable offline with `etio feedback export`).
+* **Cluster health:** `GET /api/v1/cluster` reports core collector watermarks, pending windows, and per-edge liveness/acknowledgement state in distributed mode.
 
 ## Observability of Etio itself
 
@@ -119,14 +138,17 @@ after they leave the in-memory retention.
 url = "https://hooks.example.com/etio"
 events = ["opened", "analyzed", "resolved"]   # default: all
 secret_file = "/run/secrets/webhook"          # optional HMAC-SHA256 signature
+
+[notify.webhooks.headers]
+Authorization = "Bearer ..."                  # optional static headers (RFC 9110 validated)
 ```
 
 Deliveries are JSON (`{"event": "opened", "incident": {...}, "summary":
 [["cart", 0.94], ...]}`, with `X-Etio-Event` and `X-Etio-Incident` headers),
-retried with exponential backoff, and signed when a secret is configured:
-`X-Etio-Signature: sha256=<hex HMAC of the body>`. Etio can also receive
-Alertmanager webhooks (`POST /api/v1/alerts/alertmanager`) to analyse around
-an alert raised elsewhere.
+retried with jittered exponential backoff (redirects are refused), and signed
+when a secret is configured: `X-Etio-Signature: sha256=<hex HMAC of the body>`.
+Etio can also receive Alertmanager webhooks (`POST /api/v1/alerts/alertmanager`)
+to analyse around an alert raised elsewhere.
 
 ## Distributed mode
 

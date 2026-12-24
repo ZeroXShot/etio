@@ -112,7 +112,7 @@
     "cv_avg5_heuristic": "0.9424",
     "cv_avg5_learned": "0.9542",
     "dataset_revision": "afeacb11bcc94dadfd1c8f483ee4377b2b8b614e",
-    "etio_version": "0.3.0",
+    "etio_version": "0.5.0",
     "l2": "0.1",
     "prior": "heuristic model (MAP, Gaussian)",
     "sources": "metrics,traces,logs",

@@ -80,25 +80,32 @@ design decision is what makes the distributed mode simple: edges produce
 summaries, cores merge them.
 
 **Series and detectors.** Each summary becomes one value per series
-(`service × signal`), written to a ring buffer holding `retention` of
-history. Each series has its own detector (see
-[algorithms](algorithms.md)); a service is anomalous in a window when one of
-its series is confirmed anomalous for `confirm_windows` windows with enough
-surprise.
+(`service × signal`), written to a lazily grown window-major ring buffer
+holding `retention` of history. Rows use 2-bit per-series tags to elide
+`NaN` and `+0.0` entries while keeping every other `f64` bit-for-bit exact,
+cutting memory and write bandwidth on sparse/idle series by more than half.
+Each series has its own detector (see [algorithms](algorithms.md)); a
+service is anomalous in a window when one of its series is confirmed
+anomalous for `confirm_windows` windows with enough surprise.
 
 **Incidents.** The incident policy opens an incident when at least
 `min_services` services are anomalous together, when one service is
 severely so, or when an entry point's *user-facing* signals (latency,
-errors, traffic: what users experience) are anomalous. It records which
-signal of each service triggered it, schedules root-cause analyses (`rca_delay` after opening, then every
-`rca_interval`), and resolves it after `resolve_after` of quiet. Incident IDs
-derive from the data (start time and hash of the trigger), so a replay
-produces the same IDs.
+errors, traffic: what users experience) are anomalous. Temporary
+maintenance silences (`/api/v1/silences`) exclude planned work without
+restarting the server. Incidents record which signal of each service
+triggered them, schedule root-cause analyses (`rca_delay` after opening,
+then every `rca_interval`), can be reanalysed on demand with any method
+(`POST /api/v1/incidents/{id}/reanalyze`), and resolve after `resolve_after`
+of quiet. Incident IDs derive from the data (start time and hash of the
+trigger), so a replay produces the same IDs.
 
 **Memory is bounded everywhere**: interned strings (sharded, capped), series
-count, open windows, buffered spans per trace and in total, log templates per
-service (LRU), counter streams. Every bound has a counter exported as a
-metric, so saturation is visible rather than silent.
+count, open windows, buffered spans per trace and in total (with consecutive
+same-trace span coalescing and recycled span buffers), log templates per
+service (LRU + per-token byte ceiling), counter streams, graph edges, entry
+points, maintenance silences, and core releaser backlogs. Every bound has a
+counter exported as a metric, so saturation is visible rather than silent.
 
 ## The server
 
@@ -117,24 +124,28 @@ about 4× faster than decoding with `prost` (see `cargo bench -p etio-otlp`).
 They are verified against `prost` by differential property tests, including
 field reordering and unknown fields.
 
-**Persistence.** Snapshots of the engine state (postcard, lz4, CRC32,
-written to a temporary file and renamed) are taken periodically and at
-shutdown. A restored engine marks the windows whose data was in flight at
-snapshot time as gaps, so it does not raise alarms on incomplete data.
-Incidents and operator feedback also go to SQLite for history beyond the
-in-memory retention.
+**Persistence.** Snapshots of the engine state (format 3: postcard, lz4,
+CRC32, created atomically with `0600` permissions and renamed) are taken
+periodically and at shutdown, and can be verified offline with
+`etio snapshot inspect`. On restore, every internal invariant of the series
+store, detectors, and dependency graph is validated, and windows whose data
+was in flight at snapshot time are marked as gaps so restarts do not raise
+alarms on incomplete data. Incidents and operator feedback also go to SQLite
+for history beyond in-memory retention, merged seamlessly in
+`GET /api/v1/incidents` and exportable via `etio feedback export`.
 
-**Security.** See [security](security.md): bearer tokens compared in constant
-time, TLS and mutual TLS with rustls, secrets read from files, request and
-decompression limits, HMAC-signed webhooks.
+**Security.** See [security](security.md): constant-time bearer tokens,
+zeroised file secrets, TLS and mutual TLS with rustls, HTTP/gRPC connection
+and concurrency caps, header read timeouts, request/zstd-window/decompression
+limits, defensive HTTP headers, and redirect-disabled HMAC-signed webhooks.
 
 ## Distributed mode
 
-A single engine thread handles more than half a million spans per second
-(the scale benchmark, `etio sim bench`, sustains 1.7 M spans/s on three
-cores, each running a simulator and an engine). Beyond that, or to aggregate
-telemetry close to where it is produced, Etio runs as **edges** and
-**cores**:
+A single engine thread handles over one million spans per second (the scale
+benchmark, `etio sim bench`, sustains 4.2–4.3 M spans/s across four workers,
+each running a simulator and an engine simultaneously, at ~95 MiB peak RSS).
+Beyond that, or to aggregate telemetry close to where it is produced, Etio
+runs as **edges** and **cores** (monitored via `GET /api/v1/cluster`):
 
 ```
  apps ─► OTel Collector ──(trace-ID load balancing)──► edge-0 ─┐  summaries (gRPC stream,

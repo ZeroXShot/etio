@@ -5,7 +5,7 @@ OpenTelemetry. It ingests traces, metrics and logs over OTLP, detects
 anomalies per signal, groups them into incidents, and ranks the services most
 likely to have caused each incident, with the evidence behind the ranking.
 
-Status: pre-release (0.1). Interfaces, configuration keys and on-disk formats
+Status: pre-release (0.5). Interfaces, configuration keys and on-disk formats
 may change between minor versions until 1.0.
 
 ![Incident report in the web UI](docs/images/incident.png)
@@ -25,12 +25,18 @@ call graph and the reasons behind the ranking.
 - **Detection**: per-series robust baselines, extreme-value thresholds
   (SPOT), robust CUSUM for gradual shifts, and conformal p-values for
   near-constant series.
-- **Ranking**: a linear listwise model over 20 scale-free features, with
-  exact per-feature contributions and rule-based explanations. BARO, N-Sigma,
-  max-score and random-walk rankers are available for comparison.
-- **Server**: REST API, server-sent events, web UI, Prometheus metrics,
-  signed webhooks, snapshots and SQLite history, bearer-token authentication,
-  TLS and mutual TLS.
+- **Ranking**: a linear listwise model (`etio-rank-v2`) over 25 scale-free
+  features (Feature Set v3: spike-resistant `p90`, sustained and peak
+  deviations, spike-gated category evidence, silent-crash detection and
+  graph random walk), with exact per-feature contributions and rule-based
+  explanations. BARO, N-Sigma, max-score and random-walk rankers are
+  available for comparison.
+- **Server**: REST API (including maintenance silences, incident history
+  filters, on-demand reanalysis, feedback APIs and cluster health),
+  server-sent events, web UI, Prometheus metrics, redirect-disabled
+  HMAC-signed webhooks with custom headers, snapshots (format 3, compact
+  2-bit zero/NaN elision) and SQLite history, bearer-token authentication,
+  TLS and mutual TLS, and hardened transport/decompression bounds.
 - **Distributed mode**: edge nodes aggregate telemetry into mergeable window
   summaries and stream them to one or more core nodes, which run detection
   and analysis.
@@ -131,8 +137,11 @@ that order. Unknown keys are rejected. Secrets (tokens, keys, webhook
 secrets) are read from files referenced by the configuration.
 
 ```sh
-etio config default     # print every setting with its default value
-etio config check FILE  # validate a configuration file
+etio config default                         # print every setting with its default value
+etio config check FILE                      # validate a configuration file
+etio analyze INPUT.json --format markdown   # offline RCA report (json or markdown)
+etio snapshot inspect engine.snapshot       # verify checksum & inspect snapshot metadata
+etio feedback export --data-dir DIR         # export operator feedback (json or jsonl)
 ```
 
 See [docs/operations.md](docs/operations.md) for the main settings, sizing,
@@ -146,11 +155,18 @@ excluded) on Online Boutique, Sock Shop and Train Ticket. Given the telemetry
 and the injection time, each method ranks the services. The metric is Avg@5,
 the mean of top-1 to top-5 accuracy.
 
-| Suite | Etio (default) | Etio (heuristic weights) | N-Sigma | BARO | BARO (reference code) |
-|---|---|---|---|---|---|
-| RE1 (373 cases, metrics) | 0.917 [0.895, 0.937] | 0.900 | 0.88 | 0.89 | 0.85 |
-| RE2 (270 cases, metrics, logs, traces) | 0.945 [0.926, 0.964] | 0.917 | 0.89 | 0.75 | 0.76 |
-| RE3 (90 cases, code-level faults) | 0.936 [0.909, 0.960] | 0.887 | 0.88 | 0.68 | 0.80 |
+| Suite | Etio (default ensemble) | Etio (learned) | Etio (heuristic) | N-Sigma | BARO | BARO (reference code) |
+|---|---|---|---|---|---|---|
+| RE1 (373 cases, metrics) | **0.942** [0.923, 0.958] | 0.942 [0.923, 0.959] | 0.935 | 0.88 | 0.89 | 0.85 |
+| RE2 (270 cases, metrics, logs, traces) | **0.972** [0.958, 0.984] | 0.975 [0.961, 0.987] | 0.968 | 0.89 | 0.75 | 0.76 |
+| RE3 (90 cases, code-level faults) | **0.927** [0.896, 0.956] | 0.942 [0.916, 0.967] | 0.896 | 0.88 | 0.68 | 0.80 |
+
+Pooled across all 733 cases (strict nested leave-one-system-out CV):
+**0.954** learned, **0.951** ensemble default, **0.942** untrained heuristic.
+On the 72-scenario streaming simulator benchmark (`etio sim bench`, 10–100
+services, 104.4 M spans): **100 %** detection, **98.6 %** first-analysis
+AC@1 (71/72), **100 %** AC@3, sustaining **4.2–4.3 M spans/s** on 4 workers
+at **~95 MiB** peak RSS.
 
 Notes:
 

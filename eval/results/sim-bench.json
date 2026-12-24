@@ -32,9 +32,9 @@
     },
     "false_incidents": 0,
     "detection_delay_s": 7.0,
-    "first_rank": 2,
+    "first_rank": 1,
     "last_rank": 1,
-    "first_top": "svc-1",
+    "first_top": "svc-5",
     "spans": 376039
   },
   {
@@ -184,7 +184,7 @@
     "false_incidents": 0,
     "detection_delay_s": 11.0,
     "first_rank": 1,
-    "last_rank": 2,
+    "last_rank": 1,
     "first_top": "svc-5",
     "spans": 322107
   },
@@ -484,9 +484,9 @@
     },
     "false_incidents": 0,
     "detection_delay_s": 7.0,
-    "first_rank": 2,
-    "last_rank": 5,
-    "first_top": "svc-4",
+    "first_rank": 1,
+    "last_rank": 1,
+    "first_top": "svc-14",
     "spans": 604917
   },
   {
@@ -597,9 +597,9 @@
     },
     "false_incidents": 0,
     "detection_delay_s": 7.0,
-    "first_rank": 2,
+    "first_rank": 1,
     "last_rank": 1,
-    "first_top": "svc-9",
+    "first_top": "svc-12",
     "spans": 1031662
   },
   {
@@ -711,7 +711,7 @@
     "false_incidents": 0,
     "detection_delay_s": 7.0,
     "first_rank": 1,
-    "last_rank": 2,
+    "last_rank": 1,
     "first_top": "svc-1",
     "spans": 685432
   },
@@ -729,9 +729,9 @@
     },
     "false_incidents": 0,
     "detection_delay_s": 28.0,
-    "first_rank": 3,
+    "first_rank": 1,
     "last_rank": 1,
-    "first_top": "svc-5",
+    "first_top": "svc-25",
     "spans": 1048981
   },
   {
@@ -747,7 +747,7 @@
       "duration_s": 300.0
     },
     "false_incidents": 0,
-    "detection_delay_s": 9.0,
+    "detection_delay_s": 10.0,
     "first_rank": 1,
     "last_rank": 1,
     "first_top": "svc-7",
@@ -765,7 +765,7 @@
       "start_s": 900.0,
       "duration_s": 300.0
     },
-    "false_incidents": 1,
+    "false_incidents": 0,
     "detection_delay_s": 15.0,
     "first_rank": 1,
     "last_rank": 1,
@@ -824,7 +824,7 @@
     "false_incidents": 0,
     "detection_delay_s": 7.0,
     "first_rank": 1,
-    "last_rank": 3,
+    "last_rank": 1,
     "first_top": "svc-25",
     "spans": 553318
   },
@@ -1049,9 +1049,9 @@
     },
     "false_incidents": 0,
     "detection_delay_s": 7.0,
-    "first_rank": 2,
+    "first_rank": 1,
     "last_rank": 1,
-    "first_top": "svc-18",
+    "first_top": "svc-30",
     "spans": 5196487
   },
   {
@@ -1067,10 +1067,10 @@
       "duration_s": 300.0
     },
     "false_incidents": 0,
-    "detection_delay_s": 25.0,
-    "first_rank": 3,
+    "detection_delay_s": 26.0,
+    "first_rank": 1,
     "last_rank": 1,
-    "first_top": "svc-64",
+    "first_top": "svc-49",
     "spans": 2556116
   },
   {
@@ -1161,7 +1161,7 @@
       "duration_s": 300.0
     },
     "false_incidents": 0,
-    "detection_delay_s": 9.0,
+    "detection_delay_s": 7.0,
     "first_rank": 1,
     "last_rank": 1,
     "first_top": "svc-3",
@@ -1275,9 +1275,9 @@
     },
     "false_incidents": 0,
     "detection_delay_s": 7.0,
-    "first_rank": 3,
+    "first_rank": 1,
     "last_rank": 1,
-    "first_top": "svc-65",
+    "first_top": "svc-87",
     "spans": 2425794
   },
   {
