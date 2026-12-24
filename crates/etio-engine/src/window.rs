@@ -276,6 +276,9 @@ pub struct Aggregator {
     resolution: Resolution,
     /// Open windows indexed by `w - next_to_seal` for O(1) direct indexing.
     open: VecDeque<Option<Partial>>,
+    /// Recycled empty `Partial` map to avoid per-window HashMap allocations
+    /// while bounding idle pooled memory to a single window slot.
+    pool: Option<Partial>,
     /// First window that has not been sealed yet.
     next_to_seal: Option<i64>,
     max_open_windows: i64,
@@ -290,9 +293,22 @@ impl Aggregator {
         Self {
             resolution,
             open: VecDeque::new(),
+            pool: None,
             next_to_seal: None,
             max_open_windows: i64::try_from(max_open_windows.max(1)).unwrap_or(i64::MAX),
             stats: AggregatorStats::default(),
+        }
+    }
+
+    /// Returns a consumed `Partial` to the internal pool so its HashMap tables
+    /// are reused by the next window without retaining multiple idle tables.
+    pub(crate) fn recycle_partial(&mut self, mut p: Partial) {
+        if self.pool.is_none() {
+            p.services.clear();
+            p.edges.clear();
+            p.logs.clear();
+            p.metrics.clear();
+            self.pool = Some(p);
         }
     }
 
@@ -332,7 +348,8 @@ impl Aggregator {
         if self.open.len() <= idx {
             self.open.resize_with(idx + 1, || None);
         }
-        Some(self.open[idx].get_or_insert_with(Partial::default))
+        let pool = &mut self.pool;
+        Some(self.open[idx].get_or_insert_with(|| pool.take().unwrap_or_default()))
     }
 
     /// Records an entry into a service.

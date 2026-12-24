@@ -76,7 +76,7 @@ pub struct Match {
 
 #[derive(Debug, Default, Clone)]
 struct Node {
-    children: HashMap<Box<str>, Node>,
+    children: HashMap<String, Node>,
     clusters: Vec<u32>,
 }
 
@@ -172,12 +172,12 @@ impl Drain {
             let mut node = self.root.entry(masked.len()).or_default();
             for &tok in masked.iter().take(depth - 2) {
                 let len = node.children.len();
-                node = if node.children.contains_key(tok) {
+                node = if len < max_children {
+                    node.children.entry_ref(tok).or_insert_with(Node::default)
+                } else if node.children.contains_key(tok) {
                     node.children.get_mut(tok).unwrap_or_else(|| unreachable!("present"))
-                } else if len < max_children {
-                    node.children.entry(tok.into()).or_default()
                 } else {
-                    node.children.entry(WILDCARD.into()).or_default()
+                    node.children.entry_ref(WILDCARD).or_insert_with(Node::default)
                 };
             }
             node

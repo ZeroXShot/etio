@@ -107,15 +107,32 @@ impl RobustSummary {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn of(xs: &[f64]) -> Option<Self> {
-        let mut v = finite(xs);
+        let mut v = Vec::with_capacity(xs.len());
+        let mut sum = 0.0;
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for &x in xs {
+            if x.is_finite() {
+                v.push(x);
+                sum += x;
+                min = min.min(x);
+                max = max.max(x);
+            }
+        }
         if v.is_empty() {
             return None;
         }
         let n = v.len();
-        let mean = v.iter().sum::<f64>() / n as f64;
+        let mean = sum / n as f64;
+        if min.to_bits() == max.to_bits() {
+            let var = if n > 1 && min != 0.0 {
+                v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64
+            } else {
+                0.0
+            };
+            return Some(Self { n, median: min, mad: 0.0, iqr: 0.0, mean, std_dev: var.sqrt(), min, max });
+        }
         let var = if n > 1 { v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1) as f64 } else { 0.0 };
-        let min = v.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let (median, q1, q3) = if n >= 5 {
             // Partition around the median first so Q1 and Q3 select on half-sized slices.
             let mid_lo = (n - 1) / 2;

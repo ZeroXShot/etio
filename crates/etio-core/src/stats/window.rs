@@ -14,16 +14,24 @@
 //!   "k-th element of two sorted arrays" query, answered by binary search
 //!   without materialising the deviations.
 
-use std::collections::VecDeque;
-
 use serde::{Deserialize, Serialize};
+
+/// Backing slice for compact constant-zero windows (`zero_len > 0`).
+static ZEROS: [f64; 512] = [0.0; 512];
 
 /// A fixed-capacity sliding window with exact order statistics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SortedWindow {
     capacity: usize,
-    order: VecDeque<f64>,
+    /// Circular insertion-order ring (length <= `capacity`; oldest at `head` once full).
+    order: Vec<f64>,
+    head: usize,
     sorted: Vec<f64>,
+    /// Compact representation when every value currently in the window is
+    /// `+0.0` and `zero_len <= ZEROS.len()`. While `zero_len > 0`, `order` and
+    /// `sorted` stay empty (zero heap allocation).
+    #[serde(default)]
+    zero_len: usize,
 }
 
 impl SortedWindow {
@@ -34,7 +42,7 @@ impl SortedWindow {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "window capacity must be positive");
-        Self { capacity, order: VecDeque::with_capacity(capacity), sorted: Vec::with_capacity(capacity) }
+        Self { capacity, order: Vec::new(), head: 0, sorted: Vec::new(), zero_len: 0 }
     }
 
     /// Adds a value, evicting and returning the oldest one if the window is full.
@@ -45,18 +53,67 @@ impl SortedWindow {
         if !x.is_finite() {
             return None;
         }
-        // Canonicalise -0.0 so that equal values have identical bits.
+        // Canonicalise -0.0 so that equal values have identical bits and plain
+        // floating-point `<` / `>` comparisons match `total_cmp` exactly.
         let x = if x == 0.0 { 0.0 } else { x };
+        // Compact zero-only fast path: zero heap allocations for constant-zero
+        // series (error counts/rates, novel log rates, idle series).
+        if x.to_bits() == 0 && (self.zero_len > 0 || (self.sorted.is_empty() && self.capacity <= ZEROS.len())) {
+            if self.zero_len == self.capacity {
+                return Some(0.0);
+            }
+            self.zero_len += 1;
+            return None;
+        }
+        if self.zero_len > 0 {
+            let z = self.zero_len;
+            self.zero_len = 0;
+            if z == self.capacity {
+                let mut order = Vec::with_capacity(self.capacity);
+                order.resize(self.capacity, 0.0);
+                order[0] = x;
+                let mut sorted = Vec::with_capacity(self.capacity);
+                if x < 0.0 {
+                    sorted.push(x);
+                    sorted.resize(self.capacity, 0.0);
+                } else {
+                    sorted.resize(self.capacity - 1, 0.0);
+                    sorted.push(x);
+                }
+                self.order = order;
+                self.sorted = sorted;
+                self.head = usize::from(self.capacity > 1);
+                return Some(0.0);
+            }
+            let cap = (z + 1).next_power_of_two().max(32).min(self.capacity);
+            self.order = Vec::with_capacity(cap);
+            self.order.resize(z, 0.0);
+            self.order.push(x);
+            self.sorted = Vec::with_capacity(cap);
+            if x < 0.0 {
+                self.sorted.push(x);
+                self.sorted.resize(z + 1, 0.0);
+            } else {
+                self.sorted.resize(z, 0.0);
+                self.sorted.push(x);
+            }
+            self.head = 0;
+            return None;
+        }
         if self.order.len() == self.capacity {
-            let old = self.order.pop_front()?;
-            self.order.push_back(x);
+            let old = self.order[self.head];
+            self.order[self.head] = x;
+            self.head += 1;
+            if self.head == self.capacity {
+                self.head = 0;
+            }
             if x.to_bits() != old.to_bits() {
-                let old_idx = self.sorted.partition_point(|v| v.total_cmp(&old).is_lt());
+                let old_idx = self.sorted.partition_point(|&v| v < old);
                 debug_assert!(old_idx < self.sorted.len() && self.sorted[old_idx].to_bits() == old.to_bits());
                 // Single in-place shift instead of separate remove + insert.
-                if x.total_cmp(&old).is_gt() {
+                if x > old {
                     let tail = &self.sorted[old_idx + 1..];
-                    let rel = tail.partition_point(|v| v.total_cmp(&x).is_lt());
+                    let rel = tail.partition_point(|&v| v < x);
                     let new_idx = old_idx + rel;
                     if rel > 0 {
                         self.sorted.copy_within(old_idx + 1..=new_idx, old_idx);
@@ -64,43 +121,69 @@ impl SortedWindow {
                     self.sorted[new_idx] = x;
                 } else {
                     let head = &self.sorted[..old_idx];
-                    let new_idx = head.partition_point(|v| v.total_cmp(&x).is_lt());
+                    let new_idx = head.partition_point(|&v| v < x);
                     if new_idx < old_idx {
                         self.sorted.copy_within(new_idx..old_idx, new_idx + 1);
                     }
                     self.sorted[new_idx] = x;
                 }
+                // Collapse back to zero-heap mode once transient non-zero values age out.
+                if x.to_bits() == 0
+                    && self.capacity <= ZEROS.len()
+                    && self.sorted[0].to_bits() == 0
+                    && self.sorted[self.capacity - 1].to_bits() == 0
+                {
+                    self.zero_len = self.capacity;
+                    self.order = Vec::new();
+                    self.sorted = Vec::new();
+                    self.head = 0;
+                }
             }
             return Some(old);
         }
-        let idx = self.sorted.partition_point(|v| v.total_cmp(&x).is_lt());
+        if self.order.len() == self.order.capacity() {
+            let next = (self.order.capacity().max(16) * 2).min(self.capacity);
+            self.order.reserve_exact(next - self.order.len());
+            self.sorted.reserve_exact(next - self.sorted.len());
+        }
+        let idx = self.sorted.partition_point(|&v| v < x);
         self.sorted.insert(idx, x);
-        self.order.push_back(x);
+        self.order.push(x);
         None
     }
 
     /// Number of values currently held.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.sorted.len()
+        if self.zero_len > 0 { self.zero_len } else { self.sorted.len() }
     }
 
     /// Whether the window holds no values.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.sorted.is_empty()
+        self.zero_len == 0 && self.sorted.is_empty()
     }
 
     /// Whether the window holds `capacity` values.
     #[must_use]
     pub fn is_full(&self) -> bool {
-        self.sorted.len() == self.capacity
+        self.len() == self.capacity
     }
 
     /// Whether the internal structure is consistent (used after snapshot restore).
     #[must_use]
     pub fn is_valid(&self) -> bool {
+        if self.zero_len > 0 {
+            return self.capacity > 0
+                && self.zero_len <= self.capacity
+                && self.zero_len <= ZEROS.len()
+                && self.head == 0
+                && self.order.is_empty()
+                && self.sorted.is_empty();
+        }
         self.capacity > 0
+            && self.head < self.capacity
+            && (self.head == 0 || self.order.len() == self.capacity)
             && self.order.len() == self.sorted.len()
             && self.sorted.len() <= self.capacity
             && self.sorted.iter().all(|v| v.is_finite())
@@ -116,24 +199,36 @@ impl SortedWindow {
     /// Removes all values.
     pub fn clear(&mut self) {
         self.order.clear();
+        self.head = 0;
         self.sorted.clear();
+        self.zero_len = 0;
     }
 
     /// The values in insertion order, oldest first.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
-        self.order.iter().copied()
+    pub fn iter(&self) -> impl Iterator<Item = f64> + '_ {
+        let (first, second) = if self.zero_len > 0 {
+            (&ZEROS[..self.zero_len], &[][..])
+        } else if self.order.len() == self.capacity && self.head > 0 {
+            (&self.order[self.head..], &self.order[..self.head])
+        } else {
+            (&self.order[..], &[][..])
+        };
+        first.iter().chain(second).copied()
     }
 
     /// The values in ascending order.
     #[must_use]
     pub fn sorted(&self) -> &[f64] {
-        &self.sorted
+        if self.zero_len > 0 { &ZEROS[..self.zero_len] } else { &self.sorted }
     }
 
     /// Quantile with linear interpolation (type 7). NaN if empty.
     #[must_use]
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn quantile(&self, q: f64) -> f64 {
+        if self.zero_len > 0 {
+            return 0.0;
+        }
         let n = self.sorted.len();
         if n == 0 {
             return f64::NAN;
@@ -148,7 +243,19 @@ impl SortedWindow {
     /// Median. NaN if empty.
     #[must_use]
     pub fn median(&self) -> f64 {
-        self.quantile(0.5)
+        if self.zero_len > 0 {
+            return 0.0;
+        }
+        let n = self.sorted.len();
+        if n == 0 {
+            return f64::NAN;
+        }
+        if n % 2 == 1 {
+            self.sorted[n / 2]
+        } else {
+            let lo = n / 2 - 1;
+            self.sorted[lo] + 0.5 * (self.sorted[lo + 1] - self.sorted[lo])
+        }
     }
 
     /// Sample standard deviation (NaN with fewer than two values). `O(n)`,
@@ -156,6 +263,9 @@ impl SortedWindow {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn std_dev(&self) -> f64 {
+        if self.zero_len > 0 {
+            return if self.zero_len < 2 { f64::NAN } else { 0.0 };
+        }
         let n = self.sorted.len();
         if n < 2 {
             return f64::NAN;
@@ -168,6 +278,9 @@ impl SortedWindow {
     /// Interquartile range. NaN if empty.
     #[must_use]
     pub fn iqr(&self) -> f64 {
+        if self.zero_len > 0 {
+            return 0.0;
+        }
         self.quantile(0.75) - self.quantile(0.25)
     }
 
@@ -175,6 +288,9 @@ impl SortedWindow {
     /// NaN if empty.
     #[must_use]
     pub fn mad(&self) -> f64 {
+        if self.zero_len > 0 {
+            return 0.0;
+        }
         let n = self.sorted.len();
         if n == 0 {
             return f64::NAN;

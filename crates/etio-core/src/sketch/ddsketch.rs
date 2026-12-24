@@ -211,6 +211,8 @@ impl DDSketch {
     /// Returns the position of bucket `idx` in `bins`, growing (and, if
     /// necessary, collapsing) the store without ever allocating more than
     /// `max_bins` buckets.
+    #[cold]
+    #[inline(never)]
     fn slot_for(&mut self, idx: i32) -> usize {
         if self.bins.is_empty() {
             self.offset = idx;
@@ -226,9 +228,17 @@ impl DDSketch {
             let spare = max_bins.saturating_sub(self.bins.len());
             if diff <= spare as i64 {
                 let grow = usize::try_from(diff).unwrap_or(0);
-                let mut new_bins = vec![0; grow + self.bins.len()];
-                new_bins[grow..].copy_from_slice(&self.bins);
-                self.bins = new_bins;
+                let old_len = self.bins.len();
+                let new_len = grow + old_len;
+                if self.bins.capacity() >= new_len {
+                    self.bins.resize(new_len, 0);
+                    self.bins.copy_within(0..old_len, grow);
+                    self.bins[..grow].fill(0);
+                } else {
+                    let mut new_bins = vec![0; new_len];
+                    new_bins[grow..].copy_from_slice(&self.bins);
+                    self.bins = new_bins;
+                }
                 self.offset = idx;
                 return 0;
             }

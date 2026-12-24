@@ -92,13 +92,22 @@ impl Gpd {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn fit(ys: &[f64]) -> Option<Self> {
-        if ys.len() < 2 || ys.iter().any(|y| !(y.is_finite() && *y > 0.0)) {
+        if ys.len() < 2 {
             return None;
         }
+        let mut sum = 0.0;
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for &y in ys {
+            if !(y.is_finite() && y > 0.0) {
+                return None;
+            }
+            sum += y;
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
+        }
         let n = ys.len() as f64;
-        let mean = ys.iter().sum::<f64>() / n;
-        let ymin = ys.iter().copied().fold(f64::INFINITY, f64::min);
-        let ymax = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean = sum / n;
 
         let exponential = Self { sigma: mean, xi: 0.0 };
         let mut best = (exponential.log_likelihood(ys), exponential);
@@ -274,7 +283,7 @@ impl Spot {
     pub fn new(cfg: SpotConfig) -> Self {
         Self {
             cfg,
-            calibration: Vec::with_capacity(cfg.calibration),
+            calibration: Vec::new(),
             t: None,
             peaks: VecDeque::new(),
             n: 0,
@@ -363,6 +372,14 @@ impl Spot {
 
     /// Processes one observation. Non-finite values are ignored.
     pub fn observe(&mut self, x: f64) -> SpotVerdict {
+        self.observe_for_alert(x, true)
+    }
+
+    /// Processes one observation, skipping the tail-probability computation
+    /// (`erfc` / empirical scan) on non-alarm verdicts when `need_prob` is
+    /// `false`. Internal detector state transitions are bit-for-bit identical
+    /// to [`Spot::observe`].
+    pub fn observe_for_alert(&mut self, x: f64, need_prob: bool) -> SpotVerdict {
         if !x.is_finite() {
             return match self.t {
                 None => SpotVerdict::Calibrating,
@@ -376,8 +393,8 @@ impl Spot {
             }
             return SpotVerdict::Calibrating;
         };
-        let p = self.tail_probability(x).unwrap_or(1.0);
         if x > self.z_q {
+            let p = self.tail_probability(x).unwrap_or(1.0);
             // Alarms count towards the exceedance rate but are kept out of the
             // tail model: an anomaly must not teach the detector that
             // anomalies are normal. Short, isolated excursions can be fed
@@ -385,6 +402,7 @@ impl Spot {
             self.bump_counts(true);
             return SpotVerdict::Alarm { p };
         }
+        let p = if need_prob { self.tail_probability(x).unwrap_or(1.0) } else { 1.0 };
         self.bump_counts(x > t);
         if x > t {
             self.push_peak(x - t);

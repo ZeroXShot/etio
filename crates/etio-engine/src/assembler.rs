@@ -151,6 +151,94 @@ impl TraceAssembler {
         }
     }
 
+    /// Adds a stream of spans at a fixed engine clock `now`, coalescing
+    /// consecutive spans that share a `trace_id` into a single hash-map lookup.
+    /// Calls `on_span(span.end)` for every span consumed and `on_release` for
+    /// every trace released early due to size or memory bounds.
+    pub fn add_iter_with(
+        &mut self,
+        spans: impl IntoIterator<Item = Span>,
+        now: i64,
+        mut on_span: impl FnMut(i64),
+        mut on_release: impl FnMut(&[Span]),
+    ) {
+        let mut iter = spans.into_iter().peekable();
+        let max_per_trace = self.max_spans_per_trace;
+        let max_spans = self.max_spans;
+        let timeout = self.timeout;
+        while let Some(span) = iter.next() {
+            on_span(span.end);
+            let id = span.trace_id;
+            let oversized = match self.traces.entry(id) {
+                hashbrown::hash_map::Entry::Vacant(e) => {
+                    let mut buf_spans = self.pool.pop().unwrap_or_default();
+                    buf_spans.push(span);
+                    if buf_spans.len() >= max_per_trace {
+                        self.stats.oversized += 1;
+                        on_release(&buf_spans);
+                        self.recycle(buf_spans);
+                        false
+                    } else {
+                        let buf = e.insert(Buffer { spans: buf_spans, last_arrival: now });
+                        self.buffered += 1;
+                        self.deadlines.push(Reverse((now.saturating_add(timeout), id)));
+                        // Coalesce consecutive spans of the same trace while safely below bounds.
+                        while self.buffered < max_spans
+                            && buf.spans.len() + 1 < max_per_trace
+                            && iter.peek().is_some_and(|next| next.trace_id == id)
+                        {
+                            if let Some(next) = iter.next() {
+                                on_span(next.end);
+                                buf.spans.push(next);
+                                self.buffered += 1;
+                            }
+                        }
+                        false
+                    }
+                }
+                hashbrown::hash_map::Entry::Occupied(mut e) => {
+                    let buf = e.get_mut();
+                    buf.spans.push(span);
+                    buf.last_arrival = buf.last_arrival.max(now);
+                    self.buffered += 1;
+                    if buf.spans.len() >= max_per_trace {
+                        let (_, buf) = e.remove_entry();
+                        self.buffered -= buf.spans.len();
+                        self.stats.oversized += 1;
+                        on_release(&buf.spans);
+                        self.recycle(buf.spans);
+                        true
+                    } else {
+                        while self.buffered < max_spans
+                            && buf.spans.len() + 1 < max_per_trace
+                            && iter.peek().is_some_and(|next| next.trace_id == id)
+                        {
+                            if let Some(next) = iter.next() {
+                                on_span(next.end);
+                                buf.spans.push(next);
+                                self.buffered += 1;
+                            }
+                        }
+                        false
+                    }
+                }
+            };
+            if oversized {
+                self.maybe_compact_deadlines();
+            }
+            while self.buffered > max_spans {
+                match self.pop_oldest() {
+                    Some(rel) => {
+                        self.stats.evicted += 1;
+                        on_release(&rel);
+                        self.recycle(rel);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
     /// Rebuilds the deadline heap when stale entries accumulate (for example
     /// under repeated oversized traces), keeping heap memory bounded by `traces`.
     fn maybe_compact_deadlines(&mut self) {

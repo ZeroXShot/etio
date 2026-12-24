@@ -231,6 +231,17 @@ impl SeriesDetector {
 
     /// Processes the value of the next window. `NaN` means "no data".
     pub fn observe(&mut self, x: f64) -> Observation {
+        self.observe_inner(x, true)
+    }
+
+    /// Like [`SeriesDetector::observe`], skipping the tail-probability and
+    /// `log10` surprise calculations on non-anomalous windows. State updates
+    /// and every anomalous [`Observation`] are bit-for-bit identical.
+    pub fn observe_anomalies(&mut self, x: f64) -> Observation {
+        self.observe_inner(x, false)
+    }
+
+    fn observe_inner(&mut self, x: f64, full_normal_prob: bool) -> Observation {
         if !x.is_finite() {
             return Observation::missing();
         }
@@ -275,27 +286,9 @@ impl SeriesDetector {
         };
         let harmful = self.direction.harmful(z);
 
-        let verdict = self.spot.observe(harmful);
-        // With a degenerate baseline (zero-inflated counts, idle series) a
-        // parametric p-value would call any event impossible. The conformal
-        // p-value calls it exactly as rare as the baseline says; only a
-        // sustained run (the CUSUM) can then make the series anomalous.
-        let p = if degenerate {
-            self.conformal_p(x)
-        } else {
-            match verdict {
-                SpotVerdict::Calibrating => etio_core::stats::special::normal_sf(harmful),
-                other => other.p().unwrap_or(1.0),
-            }
-        };
-        let extreme = !degenerate
-            && match verdict {
-                SpotVerdict::Calibrating => harmful > self.cfg.fallback_threshold,
-                SpotVerdict::Alarm { .. } => true,
-                _ => false,
-            };
-
-        // The CUSUM sees the winsorised residual, projected on the harmful direction.
+        // The CUSUM sees the winsorised residual, projected on the harmful
+        // direction. Running it before SPOT lets the fast path skip SPOT's
+        // tail-probability `erfc` on the 99%+ of non-anomalous windows.
         let clipped = z.clamp(-self.cfg.cusum_clip, self.cfg.cusum_clip);
         let projected = match self.direction {
             Direction::Up | Direction::Both => clipped,
@@ -307,8 +300,34 @@ impl SeriesDetector {
             Direction::Both => c.alarm_up || c.alarm_down,
         };
 
+        let need_spot_prob = !degenerate && (full_normal_prob || sustained);
+        let verdict = self.spot.observe_for_alert(harmful, need_spot_prob);
+        let extreme = !degenerate
+            && match verdict {
+                SpotVerdict::Calibrating => harmful > self.cfg.fallback_threshold,
+                SpotVerdict::Alarm { .. } => true,
+                _ => false,
+            };
+
         let anomalous = extreme || sustained;
-        let surprise = (-p.max(1e-300).log10()).clamp(0.0, self.cfg.max_surprise);
+        // With a degenerate baseline (zero-inflated counts, idle series) a
+        // parametric p-value would call any event impossible. The conformal
+        // p-value calls it exactly as rare as the baseline says; only a
+        // sustained run (the CUSUM) can then make the series anomalous.
+        let (p, surprise) = if full_normal_prob || anomalous {
+            let p = if degenerate {
+                self.conformal_p(x)
+            } else {
+                match verdict {
+                    SpotVerdict::Calibrating => etio_core::stats::special::normal_sf(harmful),
+                    other => other.p().unwrap_or(1.0),
+                }
+            };
+            let surprise = (-p.max(1e-300).log10()).clamp(0.0, self.cfg.max_surprise);
+            (p, surprise)
+        } else {
+            (1.0, 0.0)
+        };
 
         if anomalous {
             let lead = c

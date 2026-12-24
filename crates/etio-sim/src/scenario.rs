@@ -5,9 +5,8 @@ use etio_engine::{Engine, EngineConfig, Event, LogEntry, MetricKind, MetricPoint
 use etio_pipeline::logs::Severity;
 use etio_pipeline::{Span, SpanKind, SpanStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
-use crate::sim::{Fault, FaultKind, Simulation, Workload};
+use crate::sim::{Fault, FaultKind, SimSink, Simulation, Workload};
 use crate::topology::{Kind, Topology};
 
 /// A reproducible experiment: a system, a workload and faults.
@@ -146,20 +145,51 @@ impl Scenario {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn pilot_traffic(topology: &Topology, workload: &Workload, seed: u64) -> Vec<f64> {
-        let mut counts = vec![0usize; topology.services.len()];
+        struct PilotSink(Vec<usize>);
+        impl SimSink for PilotSink {
+            fn wants_logs(&self) -> bool {
+                false
+            }
+            fn push_server_span(
+                &mut self,
+                _: &Topology,
+                _: u128,
+                _: u64,
+                _: u64,
+                _: usize,
+                _: usize,
+                _: f64,
+                _: f64,
+                _: bool,
+            ) {
+            }
+            fn push_client_span(
+                &mut self,
+                _: &Topology,
+                _: &[String],
+                _: u128,
+                _: u64,
+                _: u64,
+                _: usize,
+                target: usize,
+                _: bool,
+                _: f64,
+                _: f64,
+                _: bool,
+            ) {
+                self.0[target] += 1;
+            }
+            fn push_metric(&mut self, _: usize, _: &'static str, _: f64, _: f64) {}
+            fn push_log(&mut self, _: usize, _: f64, _: bool, _: String) {}
+        }
         let Ok(mut sim) = Simulation::new(topology.clone(), workload.clone(), Vec::new(), seed ^ 0x5eed) else {
             return vec![0.0; topology.services.len()];
         };
+        let mut sink = PilotSink(vec![0usize; topology.services.len()]);
         for _ in 0..60 {
-            for span in sim.step(1.0).spans {
-                if let Some(peer) = span.peer.as_deref().or(span.db.as_deref())
-                    && let Some(i) = topology.service_index(peer)
-                {
-                    counts[i] += 1;
-                }
-            }
+            sim.step_with(1.0, &mut sink);
         }
-        counts.into_iter().map(|c| c as f64 / 60.0).collect()
+        sink.0.into_iter().map(|c| c as f64 / 60.0).collect()
     }
 
     /// Runs the scenario through a fresh engine, in accelerated time.
@@ -167,73 +197,136 @@ impl Scenario {
     /// # Errors
     /// Fails if the scenario is invalid.
     pub fn run(&self, cfg: EngineConfig) -> Result<Outcome, String> {
-        let mut engine = Engine::new(cfg).map_err(|e| e.to_string())?;
-        let mut sim = Simulation::new(self.topology.clone(), self.workload.clone(), self.faults.clone(), self.seed)?;
-        let interner = engine.interner().clone();
-        // Pre-intern all service, peer, operation and metric names once so the
-        // simulation loop does not contend on interner shards for every span.
-        let svc_syms: Vec<Sym> = self.topology.services.iter().map(|s| interner.intern(&s.name)).collect();
-        let mut sym_cache: HashMap<String, Sym> = HashMap::new();
-        for (i, s) in self.topology.services.iter().enumerate() {
-            sym_cache.insert(s.name.clone(), svc_syms[i]);
-            let call_name = format!("call {}", s.name);
-            let call_sym = interner.intern(&call_name);
-            sym_cache.insert(call_name, call_sym);
-            for op in &s.ops {
-                sym_cache.entry(op.name.clone()).or_insert_with(|| interner.intern(&op.name));
-            }
+        struct DirectSink {
+            t0: i64,
+            svc_syms: Vec<Sym>,
+            op_syms: Vec<Vec<Sym>>,
+            call_syms: Vec<Sym>,
+            cpu_sym: Sym,
+            mem_sym: Sym,
+            spans: Vec<Span>,
+            metrics: Vec<MetricPoint>,
+            logs: Vec<(Sym, i64, bool, String)>,
         }
-        let cpu_sym = interner.intern("container.cpu.utilization");
-        let mem_sym = interner.intern("container.memory.usage");
+        #[inline]
         #[allow(clippy::cast_possible_truncation)]
-        let ns = |t0: i64, t: f64| t0 + (t * 1e9).round() as i64;
-        let t0: i64 = 1_700_000_000_000_000_000;
-        let tick = 0.5;
-        let mut events: Vec<(f64, Event)> = Vec::new();
-        let mut metric_buf: Vec<MetricPoint> = Vec::new();
-        while sim.time() < self.duration_s {
-            let batch = sim.step(tick);
-            engine.ingest_spans(batch.spans.iter().map(|s| {
-                let op = sym_cache.get(&s.name).copied().unwrap_or_else(|| interner.intern(&s.name));
-                let peer =
-                    s.db.as_deref()
-                        .or(s.peer.as_deref())
-                        .map_or(Sym::EMPTY, |d| sym_cache.get(d).copied().unwrap_or_else(|| interner.intern(d)));
-                Span {
-                    trace_id: s.trace_id,
-                    span_id: s.span_id,
-                    parent_id: s.parent_id,
-                    service: svc_syms[s.service],
-                    operation: op,
-                    kind: if s.server { SpanKind::Server } else { SpanKind::Client },
-                    start: ns(t0, s.start),
-                    end: ns(t0, s.end),
-                    status: if s.error { SpanStatus::Error } else { SpanStatus::Unset },
-                    peer,
-                }
-            }));
-            metric_buf.clear();
-            for m in &batch.metrics {
-                let name = match m.name {
-                    "container.cpu.utilization" => cpu_sym,
-                    "container.memory.usage" => mem_sym,
-                    other => interner.intern(other),
+        fn ns(t0: i64, t: f64) -> i64 {
+            t0 + (t * 1e9).round() as i64
+        }
+        impl SimSink for DirectSink {
+            fn push_server_span(
+                &mut self,
+                _: &Topology,
+                trace_id: u128,
+                span_id: u64,
+                parent_id: u64,
+                service: usize,
+                op: usize,
+                start: f64,
+                end: f64,
+                error: bool,
+            ) {
+                self.spans.push(Span {
+                    trace_id,
+                    span_id,
+                    parent_id,
+                    service: self.svc_syms[service],
+                    operation: self.op_syms[service][op],
+                    kind: SpanKind::Server,
+                    start: ns(self.t0, start),
+                    end: ns(self.t0, end),
+                    status: if error { SpanStatus::Error } else { SpanStatus::Unset },
+                    peer: Sym::EMPTY,
+                });
+            }
+
+            fn push_client_span(
+                &mut self,
+                _: &Topology,
+                _: &[String],
+                trace_id: u128,
+                span_id: u64,
+                parent_id: u64,
+                caller: usize,
+                target: usize,
+                _: bool,
+                start: f64,
+                end: f64,
+                error: bool,
+            ) {
+                self.spans.push(Span {
+                    trace_id,
+                    span_id,
+                    parent_id,
+                    service: self.svc_syms[caller],
+                    operation: self.call_syms[target],
+                    kind: SpanKind::Client,
+                    start: ns(self.t0, start),
+                    end: ns(self.t0, end),
+                    status: if error { SpanStatus::Error } else { SpanStatus::Unset },
+                    peer: self.svc_syms[target],
+                });
+            }
+
+            fn push_metric(&mut self, service: usize, name: &'static str, t: f64, value: f64) {
+                let sym = match name {
+                    "container.cpu.utilization" => self.cpu_sym,
+                    "container.memory.usage" => self.mem_sym,
+                    _ => return,
                 };
-                metric_buf.push(MetricPoint {
-                    service: svc_syms[m.service],
-                    name,
-                    stream: (m.service as u64) << 8 | u64::from(m.name.len() as u8),
-                    ts: ns(t0, m.t),
-                    value: m.value,
+                self.metrics.push(MetricPoint {
+                    service: self.svc_syms[service],
+                    name: sym,
+                    stream: (service as u64) << 8 | u64::from(name.len() as u8),
+                    ts: ns(self.t0, t),
+                    value,
                     kind: MetricKind::Gauge,
                 });
             }
-            engine.ingest_metrics(&metric_buf);
-            engine.ingest_logs_iter(batch.logs.iter().map(|l| LogEntry {
-                ts: ns(t0, l.t),
-                service: svc_syms[l.service],
-                body: &l.body,
-                severity: Some(if l.error { Severity::Error } else { Severity::Info }),
+
+            fn push_log(&mut self, service: usize, t: f64, error: bool, body: String) {
+                self.logs.push((self.svc_syms[service], ns(self.t0, t), error, body));
+            }
+        }
+
+        let mut engine = Engine::new(cfg).map_err(|e| e.to_string())?;
+        let mut sim = Simulation::new(self.topology.clone(), self.workload.clone(), self.faults.clone(), self.seed)?;
+        let interner = engine.interner().clone();
+        let svc_syms: Vec<Sym> = self.topology.services.iter().map(|s| interner.intern(&s.name)).collect();
+        let mut call_syms = Vec::with_capacity(self.topology.services.len());
+        let mut op_syms = Vec::with_capacity(self.topology.services.len());
+        for s in &self.topology.services {
+            call_syms.push(interner.intern(&format!("call {}", s.name)));
+            op_syms.push(s.ops.iter().map(|op| interner.intern(&op.name)).collect());
+        }
+        let cpu_sym = interner.intern("container.cpu.utilization");
+        let mem_sym = interner.intern("container.memory.usage");
+        let t0: i64 = 1_700_000_000_000_000_000;
+        let tick = 0.5;
+        let mut events: Vec<(f64, Event)> = Vec::new();
+        let mut sink = DirectSink {
+            t0,
+            svc_syms,
+            op_syms,
+            call_syms,
+            cpu_sym,
+            mem_sym,
+            spans: Vec::new(),
+            metrics: Vec::new(),
+            logs: Vec::new(),
+        };
+        while sim.time() < self.duration_s {
+            sink.spans.clear();
+            sink.metrics.clear();
+            sink.logs.clear();
+            sim.step_with(tick, &mut sink);
+            engine.ingest_spans(sink.spans.drain(..));
+            engine.ingest_metrics(&sink.metrics);
+            engine.ingest_logs_iter(sink.logs.iter().map(|(svc, ts, error, body)| LogEntry {
+                ts: *ts,
+                service: *svc,
+                body,
+                severity: Some(if *error { Severity::Error } else { Severity::Info }),
             }));
             #[allow(clippy::cast_possible_truncation)]
             let now = t0 + (sim.time() * 1e9) as i64;

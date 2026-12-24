@@ -50,11 +50,93 @@ pub struct SeriesMeta {
 /// Identifier of a series in the store.
 pub type SeriesId = u32;
 
+const TAG_NAN: u64 = 0;
+const TAG_ZERO: u64 = 1;
+const TAG_VAL: u64 = 2;
+/// Bitmask selecting bit 1 of every 2-bit tag slot (set iff `tag == TAG_VAL`).
+const VAL_TAG_MASK: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+/// Bitmask selecting bit 0 of every 2-bit tag slot.
+const LOW_TAG_MASK: u64 = 0x5555_5555_5555_5555;
+
+/// Bit-exact compact window row: elides `NaN` and `+0.0` entries via a 2-bit
+/// per-series tag bitmap while storing every other `f64` verbatim.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SlotRow {
+    /// Number of series recorded in this window (`0` = empty/gap).
+    len: usize,
+    /// 2 bits per series (32 series per word): `00` = NaN, `01` = `+0.0`, `10` = `values`.
+    tags: Vec<u64>,
+    /// Exact `f64` values for series tagged `10`, in ascending series-id order.
+    values: Vec<f64>,
+}
+
+impl SlotRow {
+    fn clear(&mut self) {
+        self.len = 0;
+        self.tags.clear();
+        self.values.clear();
+    }
+
+    fn get(&self, idx: usize) -> f64 {
+        if idx >= self.len {
+            return f64::NAN;
+        }
+        let word_idx = idx >> 5;
+        let shift = (idx & 31) << 1;
+        let word = self.tags[word_idx];
+        match (word >> shift) & 0b11 {
+            TAG_NAN => f64::NAN,
+            TAG_ZERO => 0.0,
+            _ => {
+                let mut pos = 0usize;
+                for &w in &self.tags[..word_idx] {
+                    pos += (w & VAL_TAG_MASK).count_ones() as usize;
+                }
+                if shift > 0 {
+                    let mask = (1u64 << shift) - 1;
+                    pos += (word & mask & VAL_TAG_MASK).count_ones() as usize;
+                }
+                self.values[pos]
+            }
+        }
+    }
+
+    fn is_valid(&self, max_series: usize) -> bool {
+        if self.len == 0 {
+            return self.tags.is_empty() && self.values.is_empty();
+        }
+        if self.len > max_series {
+            return false;
+        }
+        let words = self.len.div_ceil(32);
+        if self.tags.len() != words {
+            return false;
+        }
+        let rem = self.len & 31;
+        if rem > 0 {
+            let tail_mask = !((1u64 << (rem << 1)) - 1);
+            if self.tags[words - 1] & tail_mask != 0 {
+                return false;
+            }
+        }
+        let mut stored = 0usize;
+        for &w in &self.tags {
+            // Reject reserved `0b11` tag values.
+            if (w & (w >> 1) & LOW_TAG_MASK) != 0 {
+                return false;
+            }
+            stored += (w & VAL_TAG_MASK).count_ones() as usize;
+        }
+        stored == self.values.len()
+    }
+}
+
 /// The hot store.
 ///
-/// History is stored window-major in a lazily grown circular ring (`slots`),
-/// so writing a window is one sequential L1-friendly write and unused future
-/// retention slots consume zero heap memory until windows actually arrive.
+/// History is stored window-major in a lazily grown circular ring (`slots`)
+/// with 2-bit zero/NaN elision, so writing a window is one sequential
+/// L1-friendly pass and sparse/idle series consume 2 bits per window instead
+/// of 8 bytes while preserving every `f64` bit-for-bit.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SeriesStore {
     capacity: usize,
@@ -64,12 +146,15 @@ pub struct SeriesStore {
     meta: Vec<SeriesMeta>,
     /// Window index corresponding to `slots[0]`, set on the first write.
     base_window: Option<i64>,
-    /// Window-major circular ring: `slots[slot][series_id]`. Empty vec = gap.
-    slots: Vec<Vec<f64>>,
+    /// Window-major circular ring of compact rows.
+    slots: Vec<SlotRow>,
     detectors: Vec<SeriesDetector>,
     /// Latest window written.
     last_window: Option<i64>,
     rejected: u64,
+    /// Reusable scratch buffer for compact row encoding (avoids per-window allocation).
+    #[serde(skip)]
+    val_scratch: Vec<f64>,
 }
 
 impl SeriesStore {
@@ -87,6 +172,7 @@ impl SeriesStore {
             detectors: Vec::new(),
             last_window: None,
             rejected: 0,
+            val_scratch: Vec::new(),
         }
     }
 
@@ -198,8 +284,8 @@ impl SeriesStore {
         if self.slots.len() > self.capacity {
             return Err(format!("ring slot count {} exceeds capacity {}", self.slots.len(), self.capacity));
         }
-        if self.slots.iter().any(|r| r.len() > n) {
-            return Err("window slot length exceeds series count".into());
+        if self.slots.iter().any(|r| !r.is_valid(n)) {
+            return Err("corrupted window slot in snapshot".into());
         }
         if self.last_window.is_some() && self.base_window.is_none() {
             return Err("missing base window in snapshot".into());
@@ -253,6 +339,21 @@ impl SeriesStore {
     /// Panics if `values` does not have one entry per series, or if windows
     /// are written out of order.
     pub fn write_window_into(&mut self, window: i64, values: &[f64], out: &mut Vec<Observation>) {
+        self.write_window_impl(window, values, out, true);
+    }
+
+    /// Like [`SeriesStore::write_window_into`], using the alert fast path that
+    /// skips tail-probability `erfc`/`log10` work on non-anomalous series while
+    /// preserving bit-for-bit identical detector state and anomalous verdicts.
+    ///
+    /// # Panics
+    /// Panics if `values` does not have one entry per series, or if windows
+    /// are written out of order.
+    pub fn write_window_anomalies_into(&mut self, window: i64, values: &[f64], out: &mut Vec<Observation>) {
+        self.write_window_impl(window, values, out, false);
+    }
+
+    fn write_window_impl(&mut self, window: i64, values: &[f64], out: &mut Vec<Observation>, full_normal_prob: bool) {
         assert_eq!(values.len(), self.meta.len(), "one value per series");
         if let Some(last) = self.last_window {
             assert!(window > last, "windows must be written in order ({window} after {last})");
@@ -261,23 +362,51 @@ impl SeriesStore {
         self.clear_skipped(window);
         let slot = self.slot(window);
         if self.slots.len() <= slot {
-            self.slots.resize_with(slot + 1, Vec::new);
+            self.slots.resize_with(slot + 1, SlotRow::default);
         }
+        let n = values.len();
+        let words = n.div_ceil(32);
         let row = &mut self.slots[slot];
-        row.clear();
-        // Round capacity up to multiples of 64 to avoid both repeated reallocs
-        // as series appear and 2x geometric over-allocation across thousands of slots.
-        if row.capacity() < values.len() {
-            let target = (values.len() + 63) & !63;
-            row.reserve_exact(target);
+        row.len = n;
+        row.tags.clear();
+        if row.tags.capacity() < words {
+            let cap = (words + 3) & !3;
+            row.tags.reserve_exact(cap);
         }
+        self.val_scratch.clear();
         out.clear();
-        out.reserve(values.len());
-        for (i, &v) in values.iter().enumerate() {
-            let v = if v.is_nan() { self.meta[i].fill.value() } else { v };
-            row.push(v);
-            out.push(self.detectors[i].observe(v));
+        out.reserve(n);
+        let mut word = 0u64;
+        for (i, &raw) in values.iter().enumerate() {
+            let v = if raw.is_nan() { self.meta[i].fill.value() } else { raw };
+            let tag = if v.is_nan() {
+                TAG_NAN
+            } else if v.to_bits() == 0 {
+                TAG_ZERO
+            } else {
+                self.val_scratch.push(v);
+                TAG_VAL
+            };
+            let lane = i & 31;
+            word |= tag << (lane << 1);
+            if lane == 31 {
+                row.tags.push(word);
+                word = 0;
+            }
+            let obs =
+                if full_normal_prob { self.detectors[i].observe(v) } else { self.detectors[i].observe_anomalies(v) };
+            out.push(obs);
         }
+        if (n & 31) != 0 {
+            row.tags.push(word);
+        }
+        row.values.clear();
+        let need = self.val_scratch.len();
+        if row.values.capacity() < need {
+            let target = (need + 7) & !7;
+            row.values.reserve_exact(target);
+        }
+        row.values.extend_from_slice(&self.val_scratch);
         self.last_window = Some(window);
     }
 
@@ -320,10 +449,63 @@ impl SeriesStore {
                 if w > last || w <= oldest || w < created {
                     f64::NAN
                 } else {
-                    self.slots.get(self.slot(w)).and_then(|row| row.get(idx)).copied().unwrap_or(f64::NAN)
+                    self.slots.get(self.slot(w)).map_or(f64::NAN, |row| row.get(idx))
                 }
             })
             .collect()
+    }
+
+    /// Values of every series for windows `from..=to`, decoded in a single
+    /// window-major sequential pass without per-series popcounts. Bit-for-bit
+    /// identical to calling [`SeriesStore::read`] for every series id.
+    #[must_use]
+    pub fn read_all(&self, from: i64, to: i64) -> Vec<Vec<f64>> {
+        let n_series = self.meta.len();
+        if to < from {
+            return vec![Vec::new(); n_series];
+        }
+        let len = usize::try_from(to.saturating_sub(from).saturating_add(1)).unwrap_or(0);
+        let Some(last) = self.last_window else {
+            return vec![vec![f64::NAN; len.min(self.capacity.saturating_add(1))]; n_series];
+        };
+        let mut out: Vec<Vec<f64>> = (0..n_series).map(|_| vec![f64::NAN; len]).collect();
+        let cap = i64::try_from(self.capacity).unwrap_or(i64::MAX);
+        let oldest = last.saturating_sub(cap);
+        for (wi, w) in (from..=to).enumerate() {
+            if w > last || w <= oldest {
+                continue;
+            }
+            let Some(row) = self.slots.get(self.slot(w)) else { continue };
+            if row.len == 0 {
+                continue;
+            }
+            let mut val_idx = 0usize;
+            for (word_idx, &word) in row.tags.iter().enumerate() {
+                let base = word_idx << 5;
+                let end = (base + 32).min(row.len);
+                let mut bits = word;
+                for (meta, series_out) in self.meta[base..end].iter().zip(&mut out[base..end]) {
+                    let tag = bits & 0b11;
+                    bits >>= 2;
+                    match tag {
+                        TAG_ZERO => {
+                            if w >= meta.created {
+                                series_out[wi] = 0.0;
+                            }
+                        }
+                        TAG_VAL => {
+                            let v = row.values[val_idx];
+                            val_idx += 1;
+                            if w >= meta.created {
+                                series_out[wi] = v;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether a series is currently in an anomalous episode.

@@ -85,6 +85,165 @@ impl Fault {
     }
 }
 
+/// Compact internal error cause passed up the simulated call tree so error
+/// strings are formatted only when a caller actually emits a log line.
+#[derive(Copy, Clone)]
+enum FailCause {
+    Timeout { target: usize, timeout_ms: f64 },
+    Refused(usize),
+    Query(usize),
+    Upstream(usize),
+}
+
+impl FailCause {
+    fn format(self, topology: &Topology) -> String {
+        match self {
+            Self::Timeout { target, timeout_ms } => {
+                format!("timeout calling {} after {timeout_ms:.0} ms", topology.services[target].name)
+            }
+            Self::Refused(target) => format!("connection refused by {}", topology.services[target].name),
+            Self::Query(target) => format!("{} query failed", topology.services[target].name),
+            Self::Upstream(target) => format!("upstream {} returned an error", topology.services[target].name),
+        }
+    }
+}
+
+/// Sink for simulated telemetry so internal callers (warm-up, pilot traffic,
+/// scale benchmarks) can consume spans/metrics/logs without intermediate
+/// `String` allocations while preserving bit-for-bit identical RNG draws.
+pub(crate) trait SimSink {
+    fn wants_logs(&self) -> bool {
+        true
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn push_server_span(
+        &mut self,
+        topology: &Topology,
+        trace_id: u128,
+        span_id: u64,
+        parent_id: u64,
+        service: usize,
+        op: usize,
+        start: f64,
+        end: f64,
+        error: bool,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn push_client_span(
+        &mut self,
+        topology: &Topology,
+        call_names: &[String],
+        trace_id: u128,
+        span_id: u64,
+        parent_id: u64,
+        caller: usize,
+        target: usize,
+        is_datastore: bool,
+        start: f64,
+        end: f64,
+        error: bool,
+    );
+    fn push_metric(&mut self, service: usize, name: &'static str, t: f64, value: f64);
+    fn push_log(&mut self, service: usize, t: f64, error: bool, body: String);
+}
+
+struct NullSink;
+
+impl SimSink for NullSink {
+    fn wants_logs(&self) -> bool {
+        false
+    }
+    fn push_server_span(&mut self, _: &Topology, _: u128, _: u64, _: u64, _: usize, _: usize, _: f64, _: f64, _: bool) {
+    }
+    fn push_client_span(
+        &mut self,
+        _: &Topology,
+        _: &[String],
+        _: u128,
+        _: u64,
+        _: u64,
+        _: usize,
+        _: usize,
+        _: bool,
+        _: f64,
+        _: f64,
+        _: bool,
+    ) {
+    }
+    fn push_metric(&mut self, _: usize, _: &'static str, _: f64, _: f64) {}
+    fn push_log(&mut self, _: usize, _: f64, _: bool, _: String) {}
+}
+
+struct BatchSink<'a>(&'a mut Batch);
+
+impl SimSink for BatchSink<'_> {
+    fn push_server_span(
+        &mut self,
+        topology: &Topology,
+        trace_id: u128,
+        span_id: u64,
+        parent_id: u64,
+        service: usize,
+        op: usize,
+        start: f64,
+        end: f64,
+        error: bool,
+    ) {
+        self.0.spans.push(SimSpan {
+            trace_id,
+            span_id,
+            parent_id,
+            service,
+            name: topology.services[service].ops[op].name.clone(),
+            server: true,
+            start,
+            end,
+            error,
+            db: None,
+            peer: None,
+        });
+    }
+
+    fn push_client_span(
+        &mut self,
+        topology: &Topology,
+        call_names: &[String],
+        trace_id: u128,
+        span_id: u64,
+        parent_id: u64,
+        caller: usize,
+        target: usize,
+        is_datastore: bool,
+        start: f64,
+        end: f64,
+        error: bool,
+    ) {
+        let target_name = topology.services[target].name.clone();
+        let db = is_datastore.then(|| target_name.clone());
+        self.0.spans.push(SimSpan {
+            trace_id,
+            span_id,
+            parent_id,
+            service: caller,
+            name: call_names[target].clone(),
+            server: false,
+            start,
+            end,
+            error,
+            db,
+            peer: Some(target_name),
+        });
+    }
+
+    fn push_metric(&mut self, service: usize, name: &'static str, t: f64, value: f64) {
+        self.0.metrics.push(SimMetric { service, name, t, value });
+    }
+
+    fn push_log(&mut self, service: usize, t: f64, error: bool, body: String) {
+        self.0.logs.push(SimLog { service, t, error, body });
+    }
+}
+
 /// A simulated span.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SimSpan {
@@ -259,8 +418,9 @@ impl Simulation {
         // A monitored system is already running when monitoring starts: run
         // a silent warm-up so load estimates, queues and memory start in
         // steady state instead of ramping up from zero.
+        let mut null_sink = NullSink;
         for _ in 0..(WARMUP_S / 0.5) as usize {
-            let _ = sim.step(0.5);
+            sim.step_with(0.5, &mut null_sink);
         }
         sim.t = 0.0;
         sim.next_metrics = 0.0;
@@ -306,6 +466,13 @@ impl Simulation {
     #[allow(clippy::cast_precision_loss)]
     pub fn step(&mut self, dt: f64) -> Batch {
         let mut batch = Batch::default();
+        self.step_with(dt, &mut BatchSink(&mut batch));
+        batch
+    }
+
+    /// Advances the simulation by `dt` seconds, writing telemetry directly into `sink`.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn step_with<S: SimSink>(&mut self, dt: f64, sink: &mut S) {
         let (t0, t1) = (self.t, self.t + dt);
         let phase = std::f64::consts::TAU * t0 / self.workload.period_s.max(1.0);
         let rate = (self.workload.rate * (1.0 + self.workload.modulation * phase.sin())).max(0.0);
@@ -324,16 +491,15 @@ impl Simulation {
             }
             let (svc, op) = (entry.service, entry.op);
             let trace = (u128::from(self.rng.next_u64()) << 64) | u128::from(self.rng.next_u64()) | 1;
-            self.execute(svc, op, start, trace, 0, 0, &mut batch);
+            self.execute(svc, op, start, trace, 0, 0, sink);
         }
-        self.advance_state(t1, dt, &mut batch);
+        self.advance_state(t1, dt, sink);
         self.t = t1;
-        batch
     }
 
     /// Updates load estimates, memory, restarts; emits metrics when due.
     #[allow(clippy::cast_precision_loss)]
-    fn advance_state(&mut self, t: f64, dt: f64, batch: &mut Batch) {
+    fn advance_state<S: SimSink>(&mut self, t: f64, dt: f64, sink: &mut S) {
         let alpha = 1.0 - (-dt / SMOOTHING_S).exp();
         for i in 0..self.state.len() {
             let capacity = self.topology.services[i].capacity;
@@ -360,12 +526,9 @@ impl Simulation {
                     // OOM kill: the process restarts with an empty heap.
                     st.down_until = t + RESTART_S;
                     st.memory_mb = base;
-                    batch.logs.push(SimLog {
-                        service: i,
-                        t,
-                        error: true,
-                        body: "java.lang.OutOfMemoryError: Java heap space".into(),
-                    });
+                    if sink.wants_logs() {
+                        sink.push_log(i, t, true, "java.lang.OutOfMemoryError: Java heap space".into());
+                    }
                 }
             }
             st.memory_mb = st.memory_mb.max(base * 0.5);
@@ -381,20 +544,15 @@ impl Simulation {
                 let util = (self.state[i].work_rate / capacity).min(1.0);
                 let cpu = (util * 0.8 + 0.03 + cpu_extra + self.rng.normal(0.0, 0.01)).clamp(0.0, 1.0);
                 let mem = self.state[i].memory_mb * (1.0 + self.rng.normal(0.0, 0.004));
-                batch.metrics.push(SimMetric { service: i, name: "container.cpu.utilization", t, value: cpu });
-                batch.metrics.push(SimMetric {
-                    service: i,
-                    name: "container.memory.usage",
-                    t,
-                    value: mem * 1_048_576.0,
-                });
+                sink.push_metric(i, "container.cpu.utilization", t, cpu);
+                sink.push_metric(i, "container.memory.usage", t, mem * 1_048_576.0);
             }
         }
     }
 
     /// Executes one call to `svc/op` arriving at `start`; returns `(end, error)`.
     #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
-    fn execute(
+    fn execute<S: SimSink>(
         &mut self,
         svc: usize,
         op: usize,
@@ -402,7 +560,7 @@ impl Simulation {
         trace: u128,
         parent: u64,
         depth: usize,
-        batch: &mut Batch,
+        sink: &mut S,
     ) -> (f64, bool) {
         if depth > 16 {
             return (start, true);
@@ -423,7 +581,7 @@ impl Simulation {
         self.state[svc].requests += 1;
 
         let mut t = start + wait + work * 0.4;
-        let mut failed_child: Option<String> = None;
+        let mut failed_child: Option<FailCause> = None;
         let mut group_start = t;
         let mut group_end = t;
         for c_idx in 0..n_calls {
@@ -436,10 +594,10 @@ impl Simulation {
                 group_start = group_end;
             }
             let (end, error, cause) =
-                self.call(svc, call.service, call.op, call.timeout_ms * MS, call_start, trace, span_id, depth, batch);
+                self.call(svc, call.service, call.op, call.timeout_ms * MS, call_start, trace, span_id, depth, sink);
             group_end = group_end.max(end);
             if error && failed_child.is_none() {
-                failed_child = Some(cause.unwrap_or_default());
+                failed_child = cause;
             }
             t = group_end;
         }
@@ -453,45 +611,33 @@ impl Simulation {
         let own_error = self.rng.chance(own_error_rate);
         let propagated = failed_child.is_some() && self.rng.chance(0.9);
         let error = own_error || propagated;
-        let op_name = self.topology.services[svc].ops[op].name.clone();
         if error {
             self.state[svc].errors += 1;
-            let body = if own_error {
-                format!(
-                    "{op_name} failed: java.lang.IllegalStateException: invariant violated for request {}",
-                    self.rng.below(1_000_000)
-                )
-            } else {
-                format!("{op_name} failed: {}", failed_child.unwrap_or_default())
-            };
-            batch.logs.push(SimLog { service: svc, t, error: true, body });
-        } else if self.rng.chance(self.workload.log_sampling) {
-            batch.logs.push(SimLog {
-                service: svc,
-                t,
-                error: false,
-                body: format!("{op_name} completed in {:.1} ms", (t - start) * 1e3),
-            });
+            if own_error {
+                let req_id = self.rng.below(1_000_000);
+                if sink.wants_logs() {
+                    let op_name = &self.topology.services[svc].ops[op].name;
+                    let body = format!(
+                        "{op_name} failed: java.lang.IllegalStateException: invariant violated for request {req_id}"
+                    );
+                    sink.push_log(svc, t, true, body);
+                }
+            } else if sink.wants_logs() {
+                let op_name = &self.topology.services[svc].ops[op].name;
+                let cause_str = failed_child.map_or_else(String::new, |c| c.format(&self.topology));
+                sink.push_log(svc, t, true, format!("{op_name} failed: {cause_str}"));
+            }
+        } else if self.rng.chance(self.workload.log_sampling) && sink.wants_logs() {
+            let op_name = &self.topology.services[svc].ops[op].name;
+            sink.push_log(svc, t, false, format!("{op_name} completed in {:.1} ms", (t - start) * 1e3));
         }
-        batch.spans.push(SimSpan {
-            trace_id: trace,
-            span_id,
-            parent_id: parent,
-            service: svc,
-            name: op_name,
-            server: true,
-            start,
-            end: t,
-            error,
-            db: None,
-            peer: None,
-        });
+        sink.push_server_span(&self.topology, trace, span_id, parent, svc, op, start, t, error);
         (t, error)
     }
 
     /// A client call from `caller` to `target`; returns `(end, error, cause)`.
     #[allow(clippy::too_many_arguments)]
-    fn call(
+    fn call<S: SimSink>(
         &mut self,
         caller: usize,
         target: usize,
@@ -501,8 +647,8 @@ impl Simulation {
         trace: u128,
         parent: u64,
         depth: usize,
-        batch: &mut Batch,
-    ) -> (f64, bool, Option<String>) {
+        sink: &mut S,
+    ) -> (f64, bool, Option<FailCause>) {
         let client_id = self.id();
         let delay: f64 =
             self.fault_on(target, start).map(|k| if let FaultKind::Delay { ms } = k { *ms * MS } else { 0.0 }).sum();
@@ -536,37 +682,35 @@ impl Simulation {
             );
             (start + net + wait + work, failed, 2u8)
         } else {
-            let (end, error) = self.execute(target, op, start + net / 2.0, trace, client_id, depth + 1, batch);
+            let (end, error) = self.execute(target, op, start + net / 2.0, trace, client_id, depth + 1, sink);
             (end + net / 2.0, error, 3u8)
         };
 
-        let target_name = self.topology.services[target].name.clone();
         let (end, error, cause) = if callee_end - start > timeout {
-            (start + timeout, true, Some(format!("timeout calling {target_name} after {:.0} ms", timeout * 1e3)))
+            (start + timeout, true, Some(FailCause::Timeout { target, timeout_ms: timeout * 1e3 }))
         } else if callee_error {
-            let msg = match cause_kind {
-                1 => format!("connection refused by {target_name}"),
-                2 => format!("{target_name} query failed"),
-                _ => format!("upstream {target_name} returned an error"),
+            let c = match cause_kind {
+                1 => FailCause::Refused(target),
+                2 => FailCause::Query(target),
+                _ => FailCause::Upstream(target),
             };
-            (callee_end, true, Some(msg))
+            (callee_end, true, Some(c))
         } else {
             (callee_end, false, None)
         };
-        let db = is_datastore.then(|| target_name.clone());
-        batch.spans.push(SimSpan {
-            trace_id: trace,
-            span_id: client_id,
-            parent_id: parent,
-            service: caller,
-            name: self.call_names[target].clone(),
-            server: false,
+        sink.push_client_span(
+            &self.topology,
+            &self.call_names,
+            trace,
+            client_id,
+            parent,
+            caller,
+            target,
+            is_datastore,
             start,
             end,
             error,
-            db,
-            peer: Some(target_name),
-        });
+        );
         (end, error, cause)
     }
 }
