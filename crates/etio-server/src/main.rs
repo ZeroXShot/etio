@@ -45,10 +45,13 @@ enum Command {
     /// Probe a running server's readiness (for container health checks,
     /// since the image has no shell or curl). Exits non-zero when not ready.
     Health {
-        /// Readiness URL. The probe targets the server itself, so a TLS
-        /// certificate is not verified.
+        /// Readiness URL. TLS certificate verification is skipped only for
+        /// loopback targets or when `--insecure` is passed.
         #[arg(long, default_value = "http://127.0.0.1:7070/readyz")]
         url: String,
+        /// Skip TLS certificate verification for non-loopback targets.
+        #[arg(long)]
+        insecure: bool,
     },
     /// Rank root causes offline, from a JSON analysis input (see `RcaInput`).
     Analyze {
@@ -235,12 +238,23 @@ fn sim(action: SimAction) -> anyhow::Result<()> {
     }
 }
 
-fn health(url: &str) -> anyhow::Result<()> {
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    match parsed.host_str() {
+        Some("localhost") => true,
+        Some(h) => h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+fn health(url: &str, insecure: bool) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
+        let allow_invalid = insecure || is_loopback_url(url);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(3))
-            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(allow_invalid)
             .build()?;
         let status = client.get(url).send().await?.status();
         anyhow::ensure!(status.is_success(), "{url} answered {status}");
@@ -270,7 +284,7 @@ fn main() -> ExitCode {
                 .map_err(Into::into)
         }
         Command::Analyze { input, method, model } => analyze(&input, &method, model),
-        Command::Health { url } => health(&url),
+        Command::Health { url, insecure } => health(&url, insecure),
         Command::Sim { action } => sim(action),
     };
     match result {

@@ -108,11 +108,12 @@ pub fn score_series(
             // computed over the abnormal period would shrink the anomaly it
             // is supposed to measure. Sparse series (more than half zeros)
             // have MAD = IQR = 0; their standard deviation still measures
-            // their typical fluctuation. An exactly constant reference gives
-            // no scale at all: departures from it are scored by persistence.
-            if is_constant(reference) {
+            // their typical fluctuation. An exactly constant reference (even
+            // with missing windows) gives no scale at all: departures from it
+            // are scored by persistence.
+            if summary.min.to_bits() == summary.max.to_bits() {
                 return Some(constant_reference_score(
-                    reference[0],
+                    summary.median,
                     abnormal,
                     &times[split.abnormal_start..split.abnormal_end],
                     direction,
@@ -124,6 +125,15 @@ pub fn score_series(
                 scale = summary.std_dev;
             }
             let scale = scale.max(cfg.rel_floor * summary.median.abs());
+            if !(scale > 0.0 && scale.is_finite()) {
+                return Some(constant_reference_score(
+                    summary.median,
+                    abnormal,
+                    &times[split.abnormal_start..split.abnormal_end],
+                    direction,
+                    cfg,
+                ));
+            }
             (summary.median, scale, direction)
         }
         Scaling::Iqr | Scaling::NSigma => {
@@ -346,6 +356,15 @@ mod tests {
         }
         let s = score_series(&drop, &t, split(200, 100), Direction::Up, Scaling::Robust, &cfg).unwrap();
         assert!(s.max.abs() < 1e-12);
+        // Constant-zero reference with leading NaNs must still score abnormal errors.
+        let mut with_nan = vec![0.0; 200];
+        with_nan[0] = f64::NAN;
+        with_nan[15] = f64::NAN;
+        for x in &mut with_nan[120..] {
+            *x = 1.0;
+        }
+        let s = score_series(&with_nan, &t, split(200, 100), Direction::Up, Scaling::Robust, &cfg).unwrap();
+        assert!(s.max > 15.0, "constant ref with NaNs should score high, got {}", s.max);
     }
 
     #[test]

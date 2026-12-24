@@ -175,6 +175,54 @@ impl SeriesStore {
         usize::try_from(window.rem_euclid(cap)).unwrap_or(0)
     }
 
+    /// Validates internal invariants after deserialising a snapshot.
+    ///
+    /// # Errors
+    /// Describes the first structural violation found.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.capacity < 2 {
+            return Err(format!("invalid series store capacity {}", self.capacity));
+        }
+        let n = self.meta.len();
+        if self.rings.len() != n || self.detectors.len() != n {
+            return Err(format!(
+                "inconsistent store lengths: meta={n}, rings={}, detectors={}",
+                self.rings.len(),
+                self.detectors.len()
+            ));
+        }
+        if self.rings.iter().any(|r| r.len() != self.capacity) {
+            return Err("ring buffer length does not match store capacity".into());
+        }
+        if self.detectors.iter().any(|d| !d.is_valid()) {
+            return Err("corrupted detector state in snapshot".into());
+        }
+        Ok(())
+    }
+
+    fn clear_skipped(&mut self, window: i64) {
+        let Some(last) = self.last_window else { return };
+        let gap = window.saturating_sub(last);
+        if gap <= 1 {
+            return;
+        }
+        let cap = i64::try_from(self.capacity).unwrap_or(i64::MAX);
+        if gap >= cap {
+            for ring in &mut self.rings {
+                ring.fill(f64::NAN);
+            }
+        } else {
+            let mut w = last.saturating_add(1);
+            while w < window {
+                let slot = self.slot(w);
+                for ring in &mut self.rings {
+                    ring[slot] = f64::NAN;
+                }
+                w = w.saturating_add(1);
+            }
+        }
+    }
+
     /// Writes one window: `values[id]` for every series (NaN means "no
     /// observation", replaced by the series' fill), runs every detector, and
     /// returns the observations. Windows must be written in increasing order.
@@ -187,6 +235,7 @@ impl SeriesStore {
         if let Some(last) = self.last_window {
             assert!(window > last, "windows must be written in order ({window} after {last})");
         }
+        self.clear_skipped(window);
         let slot = self.slot(window);
         let mut out = Vec::with_capacity(values.len());
         for (i, &v) in values.iter().enumerate() {
@@ -208,6 +257,7 @@ impl SeriesStore {
         if let Some(last) = self.last_window {
             assert!(window > last, "windows must be written in order ({window} after {last})");
         }
+        self.clear_skipped(window);
         let slot = self.slot(window);
         for ring in &mut self.rings {
             ring[slot] = f64::NAN;
@@ -219,14 +269,19 @@ impl SeriesStore {
     /// history or before the series existed).
     #[must_use]
     pub fn read(&self, id: SeriesId, from: i64, to: i64) -> Vec<f64> {
+        if to < from {
+            return Vec::new();
+        }
+        let len = usize::try_from(to.saturating_sub(from).saturating_add(1)).unwrap_or(0);
         let Some(last) = self.last_window else {
-            return vec![f64::NAN; usize::try_from(to - from + 1).unwrap_or(0)];
+            return vec![f64::NAN; len.min(self.capacity.saturating_add(1))];
         };
         let cap = i64::try_from(self.capacity).unwrap_or(i64::MAX);
+        let oldest = last.saturating_sub(cap);
         let meta = &self.meta[id as usize];
         let ring = &self.rings[id as usize];
         (from..=to)
-            .map(|w| if w > last || w <= last - cap || w < meta.created { f64::NAN } else { ring[self.slot(w)] })
+            .map(|w| if w > last || w <= oldest || w < meta.created { f64::NAN } else { ring[self.slot(w)] })
             .collect()
     }
 

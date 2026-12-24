@@ -123,9 +123,15 @@ pub fn spawn_forwarders(
                 let mut backoff = Duration::from_millis(250);
                 let mut jitter = etio_core::rng::Rng::seed_from_u64(u64::try_from(index).unwrap_or(0) ^ 0xed6e);
                 loop {
+                    let started = Instant::now();
                     match session(index, &endpoint, &queue, &cfg, &mut shutdown).await {
                         Ok(()) => return,
                         Err(e) => tracing::warn!(core = %endpoint, error = %e, "summary stream interrupted"),
+                    }
+                    // Reset backoff after a healthy session so an isolated drop
+                    // reconnects promptly instead of waiting 30 seconds.
+                    if started.elapsed() >= Duration::from_secs(30) {
+                        backoff = Duration::from_millis(250);
                     }
                     let wait = backoff.mul_f64(jitter.uniform(0.5, 1.5));
                     tokio::select! {
@@ -177,10 +183,20 @@ async fn session(
     })
     .await?;
     let mut inbound = client.push(ReceiverStream::new(rx)).await?.into_inner();
-    tracing::info!(core = %endpoint, "summary stream open");
+    // Wait for the core's Hello acknowledgement so we adopt its resume cursor
+    // (or surface protocol mismatches) before streaming batches.
+    let hello_resp = tokio::select! {
+        r = inbound.message() => r?.ok_or_else(|| anyhow::anyhow!("core closed stream before hello ack"))?,
+        _ = shutdown.changed() => return Ok(()),
+    };
+    if !hello_resp.error.is_empty() {
+        anyhow::bail!("core refused the stream: {}", hello_resp.error);
+    }
+    lock(&queue.outbox).ack(core, hello_resp.acked);
+    tracing::info!(core = %endpoint, resume = hello_resp.acked, "summary stream open");
 
-    let mut cursor = lock(&queue.outbox).acked(core) + 1;
-    let mut last_ack = cursor - 1;
+    let mut cursor = lock(&queue.outbox).acked(core).saturating_add(1);
+    let mut last_ack = cursor.saturating_sub(1);
     let mut progress = Instant::now();
     loop {
         // Send what the core has not seen, within the in-flight window.
@@ -267,6 +283,11 @@ impl Summaries for CoreService {
             return Err(Status::invalid_argument("the first message must be a hello"));
         };
         let (tx, rx) = mpsc::channel::<Result<PushResponse, Status>>(64);
+        if hello.edge_id.is_empty() || hello.edge_id.len() > 128 || !hello.edge_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            let _ = tx.send(Ok(refuse("invalid edge_id: must be 1-128 printable ASCII characters".into()))).await;
+            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+        }
         if hello.resolution_ns != self.resolution_ns || hello.summary_format != SUMMARY_FORMAT {
             let msg = format!(
                 "incompatible edge: resolution {} ns / format {} (core: {} ns / format {SUMMARY_FORMAT})",
@@ -295,6 +316,10 @@ impl Summaries for CoreService {
                         break;
                     }
                 };
+                if summary.window != b.window {
+                    let _ = tx.send(Ok(refuse("batch window index disagrees with summary payload".into()))).await;
+                    break;
+                }
                 let reply = match lock(&collector).accept(&edge, epoch, b.seq, summary, wall_now()) {
                     Accept::Ack(a) => PushResponse { acked: a, gap: false, error: String::new() },
                     Accept::Gap(a) => PushResponse { acked: a, gap: true, error: String::new() },
@@ -375,6 +400,7 @@ pub fn spawn_receiver(
     service: CoreService,
     interceptor: ClusterAuth,
     tls: Option<tonic::transport::ServerTlsConfig>,
+    max_message_bytes: usize,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
     let addr = listener.local_addr()?;
@@ -382,8 +408,11 @@ pub fn spawn_receiver(
     if let Some(t) = tls {
         builder = builder.tls_config(t)?;
     }
-    let router = builder
-        .add_service(tonic::service::interceptor::InterceptedService::new(SummariesServer::new(service), interceptor));
+    let svc = SummariesServer::new(service)
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+        .max_decoding_message_size(max_message_bytes);
+    let router = builder.add_service(tonic::service::interceptor::InterceptedService::new(svc, interceptor));
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let task = tokio::spawn(async move {
         let signal = async move {

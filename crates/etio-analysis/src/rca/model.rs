@@ -215,8 +215,13 @@ impl RankModel {
             return Err(ModelError::Shape);
         }
         let mut index = Vec::with_capacity(n);
+        let mut seen = [false; super::features::N_FEATURES];
         for (i, f) in self.features.iter().enumerate() {
             let idx = feature_index(f).ok_or_else(|| ModelError::UnknownFeature(f.clone()))?;
+            if seen[idx] {
+                return Err(ModelError::Parameter(format!("duplicate feature `{f}`")));
+            }
+            seen[idx] = true;
             if !self.mean[i].is_finite() {
                 return Err(ModelError::Parameter(format!("mean[{f}]")));
             }

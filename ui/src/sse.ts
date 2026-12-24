@@ -13,6 +13,9 @@ export interface SseMessage {
  * Incremental parser of the `text/event-stream` format (WHATWG HTML,
  * "Server-sent events"): feed it chunks, get complete messages back.
  */
+/** Maximum bytes buffered without a line terminator (guards against runaway streams). */
+const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
+
 export class SseParser {
   private buffer = "";
   private event = "";
@@ -20,6 +23,12 @@ export class SseParser {
 
   push(chunk: string): SseMessage[] {
     this.buffer += chunk;
+    if (this.buffer.length > MAX_SSE_BUFFER_CHARS) {
+      this.buffer = "";
+      this.event = "";
+      this.data = [];
+      throw new Error("SSE frame exceeded maximum buffer size");
+    }
     const out: SseMessage[] = [];
     for (;;) {
       const nl = this.buffer.search(/\r\n|\r|\n/);

@@ -97,12 +97,16 @@ def handle():
 @app.post("/chaos")
 def set_chaos():
     args = request.args
-    chaos.set(
-        latency_ms=float(args.get("latency_ms", 0)),
-        cpu_factor=float(args.get("cpu_factor", 1)),
-        error_rate=float(args.get("error_rate", 0)),
-        duration_s=float(args.get("duration_s", 300)),
-    )
+    try:
+        latency_ms = max(0.0, min(float(args.get("latency_ms", 0)), 30_000.0))
+        cpu_factor = max(1.0, min(float(args.get("cpu_factor", 1)), 100.0))
+        error_rate = max(0.0, min(float(args.get("error_rate", 0)), 1.0))
+        duration_s = max(0.0, min(float(args.get("duration_s", 300)), 3_600.0))
+    except ValueError:
+        return jsonify(error="invalid numeric parameter"), 400
+    if not all(math.isfinite(v) for v in (latency_ms, cpu_factor, error_rate, duration_s)):
+        return jsonify(error="parameters must be finite"), 400
+    chaos.set(latency_ms=latency_ms, cpu_factor=cpu_factor, error_rate=error_rate, duration_s=duration_s)
     log.warning("chaos injected: %s", dict(args))
     return jsonify(ok=True)
 

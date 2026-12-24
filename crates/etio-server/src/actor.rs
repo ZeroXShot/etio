@@ -280,7 +280,11 @@ fn run(
                 Ok(Control::Shutdown) | Err(_) => return drain(engine, ingest),
             },
             recv(ingest) -> msg => match msg {
-                Ok(batch) => apply(&mut engine, batch),
+                Ok(batch) => {
+                    #[allow(clippy::cast_possible_wrap)]
+                    metrics.queue_depth.set(ingest.len() as i64);
+                    apply(&mut engine, batch);
+                }
                 Err(_) => return engine,
             },
             default(timeout) => {
@@ -336,7 +340,8 @@ fn publish_stats(engine: &Engine, m: &Metrics) {
     m.late.set(s.aggregator.late);
     m.traces.set(s.traces);
     m.analyses.set(s.analyses);
-    m.incidents_open.set(i64::from(engine.incidents().any(|i| i.status == etio_engine::IncidentStatus::Open)));
+    let open = engine.incidents().filter(|i| i.status == etio_engine::IncidentStatus::Open).count();
+    m.incidents_open.set(open as i64);
 }
 
 #[cfg(test)]

@@ -153,7 +153,13 @@ class RcaEval:
 
     def fetch(self, path: str) -> Path:
         """Downloads one file (if missing), verifies it, and returns its local path."""
-        local = self.dir / path
+        rel = Path(path)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise DatasetError(f"invalid dataset path: {path!r}")
+        root = self.dir.resolve()
+        local = (self.dir / rel).resolve()
+        if not local.is_relative_to(root):
+            raise DatasetError(f"dataset path escapes data directory: {path!r}")
         if local.exists():
             return local
         meta = self._metadata([path]).get(path)

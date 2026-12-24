@@ -164,14 +164,20 @@ impl Receiver {
         Ok(stats.rejected)
     }
 
-    /// Decompresses a gzip body, refusing to inflate past the configured limit.
+    /// Decompresses a gzip or zstd body, refusing to inflate past the configured limit.
     fn inflate(&self, body: &Bytes, headers: &HeaderMap) -> Result<Bytes, (StatusCode, String)> {
-        match headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()) {
-            None | Some("identity") => Ok(body.clone()),
-            Some("gzip") => {
+        let Some(raw) = headers.get(header::CONTENT_ENCODING) else {
+            return Ok(body.clone());
+        };
+        let Ok(enc) = raw.to_str() else {
+            return Err((StatusCode::BAD_REQUEST, "non-ASCII content encoding".into()));
+        };
+        let limit = u64::try_from(self.max_decompressed).unwrap_or(u64::MAX);
+        match enc.trim().to_ascii_lowercase().as_str() {
+            "" | "identity" => Ok(body.clone()),
+            "gzip" => {
                 let mut out = Vec::new();
-                let limit = u64::try_from(self.max_decompressed).unwrap_or(u64::MAX);
-                let mut reader = flate2::read::GzDecoder::new(body.as_ref()).take(limit + 1);
+                let mut reader = flate2::read::MultiGzDecoder::new(body.as_ref()).take(limit.saturating_add(1));
                 if reader.read_to_end(&mut out).is_err() {
                     return Err((StatusCode::BAD_REQUEST, "invalid gzip body".into()));
                 }
@@ -180,7 +186,20 @@ impl Receiver {
                 }
                 Ok(Bytes::from(out))
             }
-            Some(other) => Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("unsupported content encoding `{other}`"))),
+            "zstd" => {
+                let mut out = Vec::new();
+                let decoder = zstd::stream::read::Decoder::new(body.as_ref())
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "invalid zstd body".into()))?;
+                let mut reader = decoder.take(limit.saturating_add(1));
+                if reader.read_to_end(&mut out).is_err() {
+                    return Err((StatusCode::BAD_REQUEST, "invalid zstd body".into()));
+                }
+                if out.len() > self.max_decompressed {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "decompressed body exceeds the limit".into()));
+                }
+                Ok(Bytes::from(out))
+            }
+            other => Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("unsupported content encoding `{other}`"))),
         }
     }
 }
@@ -315,9 +334,14 @@ async fn handle_http(receiver: Arc<Receiver>, signal: Signal, headers: HeaderMap
     };
     let body = match receiver.inflate(&body, &headers) {
         Ok(b) => b,
-        Err(err) => {
-            receiver.handle.metrics().request(signal.name(), "http", "invalid");
-            return err.into_response();
+        Err((status, msg)) => {
+            let outcome = match status {
+                StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported",
+                _ => "invalid",
+            };
+            receiver.handle.metrics().request(signal.name(), "http", outcome);
+            return (status, msg).into_response();
         }
     };
     let retry_after = |status: StatusCode, msg: &'static str| {

@@ -194,6 +194,9 @@ pub enum ConfigError {
     /// The retention cannot hold the analysis window.
     #[error("`retention` must be at least `incident.reference` plus 10 minutes")]
     RetentionTooShort,
+    /// Another configuration constraint failed.
+    #[error("{0}")]
+    Invalid(&'static str),
 }
 
 impl EngineConfig {
@@ -214,6 +217,30 @@ impl EngineConfig {
         }
         if self.retention < self.incident.reference + Duration::from_secs(600) {
             return Err(ConfigError::RetentionTooShort);
+        }
+        if self.detector.baseline_points == 0 || self.detector.min_baseline == 0 {
+            return Err(ConfigError::Invalid("detector baseline_points and min_baseline must be positive"));
+        }
+        if self.detector.min_baseline > self.detector.baseline_points {
+            return Err(ConfigError::Invalid("detector min_baseline must not exceed baseline_points"));
+        }
+        if !(self.detector.rel_floor.is_finite() && self.detector.rel_floor >= 0.0) {
+            return Err(ConfigError::Invalid("detector rel_floor must be finite and non-negative"));
+        }
+        if !(self.detector.spot.risk.is_finite() && self.detector.spot.risk > 0.0 && self.detector.spot.risk < 1.0) {
+            return Err(ConfigError::Invalid("detector spot.risk must be in (0, 1)"));
+        }
+        if !(self.detector.spot.init_quantile.is_finite()
+            && self.detector.spot.init_quantile > 0.0
+            && self.detector.spot.init_quantile < 1.0)
+        {
+            return Err(ConfigError::Invalid("detector spot.init_quantile must be in (0, 1)"));
+        }
+        if self.incident.confirm_windows == 0 {
+            return Err(ConfigError::Invalid("incident confirm_windows must be at least 1"));
+        }
+        if self.limits.max_series == 0 || self.limits.max_open_windows == 0 {
+            return Err(ConfigError::Invalid("limits max_series and max_open_windows must be positive"));
         }
         Ok(())
     }

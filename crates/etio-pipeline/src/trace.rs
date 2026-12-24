@@ -154,7 +154,7 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
     while let Some(u) = stack.pop() {
         let u = u as usize;
         let p = &spans[u];
-        let (ps, pe) = (p.start + offset[u], p.end + offset[u]);
+        let (ps, pe) = (p.start.saturating_add(offset[u]), p.end.saturating_add(offset[u]));
         for &c in &children[u] {
             let c = c as usize;
             if visited[c] {
@@ -162,18 +162,19 @@ pub fn analyze(spans: &[Span]) -> TraceAnalysis {
             }
             visited[c] = true;
             let ch = &spans[c];
-            let (cs, ce) = (ch.start + offset[u], ch.end + offset[u]);
-            let mut extra = 0;
+            let (cs, ce) = (ch.start.saturating_add(offset[u]), ch.end.saturating_add(offset[u]));
+            let mut extra = 0i64;
             if ch.service != p.service && (cs < ps || ce > pe) && ch.duration() <= p.duration() {
-                extra = ps + (p.duration() - ch.duration()) / 2 - cs;
+                let target_start = ps.saturating_add((p.duration() - ch.duration()) / 2);
+                extra = target_start.saturating_sub(cs);
                 out.skew_adjusted += 1;
             }
-            offset[c] = offset[u] + extra;
+            offset[c] = offset[u].saturating_add(extra);
             stack.push(idx32(c));
         }
     }
-    let start = |i: usize| spans[i].start + offset[i];
-    let end = |i: usize| spans[i].end + offset[i];
+    let start = |i: usize| spans[i].start.saturating_add(offset[i]);
+    let end = |i: usize| spans[i].end.saturating_add(offset[i]);
 
     // Entry spans: roots, or spans whose parent belongs to another service.
     let mut intervals: Vec<(i64, i64)> = Vec::new();
@@ -289,14 +290,14 @@ fn union_within(intervals: &mut [(i64, i64)], lo: i64, hi: i64) -> i64 {
         match cur {
             Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
             Some((ca, cb)) => {
-                total += cb - ca;
+                total = total.saturating_add(cb.saturating_sub(ca));
                 cur = Some((a, b));
             }
             None => cur = Some((a, b)),
         }
     }
     if let Some((a, b)) = cur {
-        total += b - a;
+        total = total.saturating_add(b.saturating_sub(a));
     }
     total
 }

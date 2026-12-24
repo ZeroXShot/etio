@@ -168,7 +168,7 @@ impl IncidentManager {
                     *e = e.max(surprise);
                 }
             }
-            if a.end - inc.last_anomaly_at >= resolve {
+            if a.end.saturating_sub(inc.last_anomaly_at) >= resolve {
                 inc.status = IncidentStatus::Resolved;
                 inc.resolved_at = Some(a.end);
                 let id = inc.id.clone();
@@ -182,7 +182,7 @@ impl IncidentManager {
                 return actions;
             }
             if a.end >= inc.next_analysis_at {
-                inc.next_analysis_at = a.end + interval;
+                inc.next_analysis_at = a.end.saturating_add(interval);
                 actions.push(Action::Analyze(inc.id.clone()));
             }
             return actions;
@@ -204,12 +204,12 @@ impl IncidentManager {
                 trigger,
                 rca: None,
                 analyses: 0,
-                next_analysis_at: a.end + delay,
+                next_analysis_at: a.end.saturating_add(delay),
             });
             actions.push(Action::Opened(id.clone()));
             if delay == 0 {
                 if let Some(inc) = &mut self.open {
-                    inc.next_analysis_at = a.end + interval;
+                    inc.next_analysis_at = a.end.saturating_add(interval);
                 }
                 actions.push(Action::Analyze(id));
             }

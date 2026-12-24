@@ -50,7 +50,9 @@ fn u64_any<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
         N::S(s) if s.is_empty() => Ok(0),
         N::S(s) => s.trim().parse().map_err(de::Error::custom),
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        N::F(f) if f >= 0.0 && f.fract() == 0.0 => Ok(f as u64),
+        N::F(f) if f.is_finite() && (0.0..18_446_744_073_709_551_616.0).contains(&f) && f.fract() == 0.0 => {
+            Ok(f as u64)
+        }
         N::F(f) => Err(de::Error::custom(format!("not an unsigned integer: {f}"))),
     }
 }

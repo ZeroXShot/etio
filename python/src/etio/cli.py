@@ -143,7 +143,7 @@ def cmd_train(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="etio-eval", description=__doc__)
+    p = argparse.ArgumentParser(prog="etio-eval", description=__doc__, allow_abbrev=False)
     p.add_argument("--data", help="dataset directory (default: $ETIO_DATA_DIR/rcaeval or ./data/rcaeval)")
     sub = p.add_subparsers(dest="cmd", required=True)
 

@@ -39,7 +39,7 @@ demo-down:
 
 # Two edges and a core fed by the simulator.
 cluster:
-	test -f examples/cluster/cluster_token || (openssl rand -hex 32 > examples/cluster/cluster_token && chmod 644 examples/cluster/cluster_token)
+	test -f examples/cluster/cluster_token || (openssl rand -hex 32 > examples/cluster/cluster_token && chmod 600 examples/cluster/cluster_token)
 	docker compose -f examples/cluster/docker-compose.yml up -d --build
 
 # Downloads RCAEval (~3 GB) and reproduces the evaluation tables.

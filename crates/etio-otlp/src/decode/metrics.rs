@@ -364,7 +364,8 @@ fn summary_points(
         }
         for (q, v) in quantiles {
             if (0.0..=1.0).contains(&q) && v.is_finite() {
-                let qname = format!("{name}.p{}", (q * 100.0).round());
+                let pct = (q * 100.0).round().abs();
+                let qname = format!("{name}.p{pct}");
                 out.push(MetricPoint {
                     service: ctx.service,
                     name: ctx.interner.intern(&qname),

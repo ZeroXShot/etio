@@ -18,6 +18,7 @@ use std::time::Duration;
 use etio_core::time::serde_duration;
 use etio_engine::EngineConfig;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// Where the server listens. A missing address disables that listener.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +392,12 @@ impl ServerConfig {
             if !(w.url.starts_with("http://") || w.url.starts_with("https://")) {
                 return Err(ConfigError::Invalid(format!("webhook URL `{}` must be http(s)", w.url)));
             }
+            if reqwest::Url::parse(&w.url).ok().and_then(|u| u.host_str().map(str::to_owned)).is_none() {
+                return Err(ConfigError::Invalid(format!("webhook URL `{}` must have a valid host", w.url)));
+            }
+            if w.timeout.is_zero() {
+                return Err(ConfigError::Invalid(format!("webhook `{}` timeout must be positive", w.url)));
+            }
             for e in &w.events {
                 if !matches!(e.as_str(), "opened" | "analyzed" | "resolved") {
                     return Err(ConfigError::Invalid(format!("unknown webhook event `{e}`")));
@@ -425,11 +432,16 @@ fn apply_override(table: &mut toml::Table, path: &str, value: &str) -> Result<()
     if parts.iter().any(String::is_empty) {
         return Err(());
     }
-    let parsed = format!("v = {value}")
-        .parse::<toml::Table>()
-        .ok()
-        .and_then(|mut t| t.remove("v"))
-        .unwrap_or_else(|| toml::Value::String(value.to_owned()));
+    let parsed = if value.contains('\n') || value.contains('\r') {
+        toml::Value::String(value.to_owned())
+    } else {
+        format!("v = {value}")
+            .parse::<toml::Table>()
+            .ok()
+            .filter(|t| t.len() == 1)
+            .and_then(|mut t| t.remove("v"))
+            .unwrap_or_else(|| toml::Value::String(value.to_owned()))
+    };
     let (last, inner) = parts.split_last().ok_or(())?;
     let mut cur = table;
     for p in inner {
@@ -439,9 +451,15 @@ fn apply_override(table: &mut toml::Table, path: &str, value: &str) -> Result<()
     Ok(())
 }
 
-/// A secret read from a file; never printed.
+/// A secret read from a file; never printed and zeroised on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl Secret {
     /// Reads and trims a secret file.

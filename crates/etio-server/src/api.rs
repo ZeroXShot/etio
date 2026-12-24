@@ -22,8 +22,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -187,6 +188,14 @@ struct Values {
 }
 
 async fn values(State(st): State<ApiState>, Query(q): Query<ValuesQuery>) -> Result<Json<Values>, ApiError> {
+    if q.from.is_some_and(|v| !v.is_finite()) || q.to.is_some_and(|v| !v.is_finite()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "from and to must be finite numbers".into()));
+    }
+    if let (Some(f), Some(t)) = (q.from, q.to)
+        && f > t
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "from must not exceed to".into()));
+    }
     let out = st
         .engine
         .with_engine(move |e: &mut Engine| {
@@ -194,9 +203,13 @@ async fn values(State(st): State<ApiState>, Query(q): Query<ValuesQuery>) -> Res
             let res: Resolution = e.config().resolution();
             let last = e.store().last_window()?;
             let to = q.to.map_or(last, |t| res.window_of(Timestamp::from_secs_f64(t)).0.min(last));
-            let span = i64::try_from(e.store().capacity()).unwrap_or(i64::MAX) - 1;
-            let from =
-                q.from.map_or(to - span.min(360), |f| res.window_of(Timestamp::from_secs_f64(f)).0).max(to - span);
+            let span = i64::try_from(e.store().capacity()).unwrap_or(i64::MAX).saturating_sub(1);
+            let min_from = to.saturating_sub(span);
+            let from = q
+                .from
+                .map_or(to.saturating_sub(span.min(360)), |f| res.window_of(Timestamp::from_secs_f64(f)).0)
+                .max(min_from)
+                .min(to);
             let vals = e.store().read(id, from, to);
             Some(Values {
                 times: (from..=to).map(|w| res.start_of(etio_core::time::WindowIdx(w)).as_secs_f64()).collect(),
@@ -250,15 +263,22 @@ async fn incidents(State(st): State<ApiState>, Query(q): Query<Limit>) -> ApiRes
 }
 
 async fn incident(State(st): State<ApiState>, Path(id): Path<String>) -> Result<Json<Incident>, ApiError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid incident id".into()));
+    }
     let lookup = id.clone();
     let found = st.engine.with_engine(move |e: &mut Engine| e.incident(&lookup).cloned()).await.map_err(unavailable)?;
     if let Some(i) = found {
         return Ok(Json(i));
     }
-    if let Some(store) = &st.store
-        && let Some(i) = store.incident(&id).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    {
-        return Ok(Json(i));
+    if let Some(store) = st.store.clone() {
+        let found = tokio::task::spawn_blocking(move || store.incident(&id))
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(i) = found {
+            return Ok(Json(i));
+        }
     }
     Err(ApiError(StatusCode::NOT_FOUND, "no such incident".into()))
 }
@@ -275,6 +295,9 @@ async fn feedback(
     Path(id): Path<String>,
     Json(f): Json<Feedback>,
 ) -> Result<StatusCode, ApiError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid incident id".into()));
+    }
     if f.root_cause.trim().is_empty() || f.root_cause.len() > 256 || f.comment.len() > 4096 {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -284,15 +307,24 @@ async fn feedback(
     let lookup = id.clone();
     let exists =
         st.engine.with_engine(move |e: &mut Engine| e.incident(&lookup).is_some()).await.map_err(unavailable)?;
-    let Some(store) = &st.store else {
+    let Some(store) = st.store.clone() else {
         return Err(ApiError(StatusCode::NOT_IMPLEMENTED, "feedback needs storage.dir to be configured".into()));
     };
-    if !exists && store.incident(&id).ok().flatten().is_none() {
+    let root_cause = f.root_cause.trim().to_owned();
+    let comment = f.comment;
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, anyhow::Error> {
+        if !exists && store.incident(&id)?.is_none() {
+            return Ok(false);
+        }
+        store.record_feedback(&id, &root_cause, &comment)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !res {
         return Err(ApiError(StatusCode::NOT_FOUND, "no such incident".into()));
     }
-    store
-        .record_feedback(&id, f.root_cause.trim(), &f.comment)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -309,6 +341,9 @@ async fn analyze(
     State(st): State<ApiState>,
     Json(req): Json<AnalyzeRequest>,
 ) -> Result<Json<etio_analysis::RcaResult>, ApiError> {
+    if !req.anomaly_time.is_finite() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "anomaly_time must be finite".into()));
+    }
     let result = st
         .engine
         .with_engine(move |e: &mut Engine| {
@@ -346,21 +381,52 @@ struct AlertAnalysis {
 
 /// Parses the RFC 3339 timestamps Alertmanager sends (`2024-01-02T03:04:05.678Z`).
 fn parse_rfc3339(s: &str) -> Option<f64> {
-    let (date, time) = s.split_once('T')?;
-    let mut d = date.split('-').map(str::parse::<i64>);
-    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let (clock, offset_s) = if let Some(c) = time.strip_suffix('Z') {
+    let (date, time) = s.split_once(['T', 't', ' '])?;
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let m: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1900..=2200).contains(&y) || !(1..=12).contains(&m) {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let (clock, offset_s) = if let Some(c) = time.strip_suffix(['Z', 'z']) {
         (c, 0i64)
     } else {
         let pos = time.rfind(['+', '-'])?;
         let (c, off) = time.split_at(pos);
         let sign = if off.starts_with('-') { -1 } else { 1 };
         let (oh, om) = off[1..].split_once(':')?;
-        (c, sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60))
+        let (oh, om): (i64, i64) = (oh.parse().ok()?, om.parse().ok()?);
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        (c, sign * (oh * 3600 + om * 60))
     };
     let mut t = clock.split(':');
-    let (hh, mm) = (t.next()?.parse::<i64>().ok()?, t.next()?.parse::<i64>().ok()?);
-    let ss: f64 = t.next()?.parse().ok()?;
+    let hh: i64 = t.next()?.parse().ok()?;
+    let mm: i64 = t.next()?.parse().ok()?;
+    let ss_str = t.next()?;
+    if t.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
+    if !ss_str.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let ss: f64 = ss_str.parse().ok()?;
+    if !(ss.is_finite() && (0.0..=60.0).contains(&ss)) {
+        return None;
+    }
     // Days from civil date (Howard Hinnant's algorithm).
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -428,6 +494,26 @@ async fn ready(State(st): State<ApiState>) -> StatusCode {
     }
 }
 
+/// Adds defensive HTTP security headers to every API and UI response.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+    if is_api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
 /// Builds the API router, optionally serving the web UI from `ui_dir`.
 pub fn router(state: ApiState, ui_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
@@ -455,7 +541,7 @@ pub fn router(state: ApiState, ui_dir: Option<PathBuf>) -> Router {
             tower_http::services::ServeDir::new(dir).fallback(tower_http::services::ServeFile::new(index)),
         );
     }
-    app.layer(tower_http::trace::TraceLayer::new_for_http())
+    app.layer(axum::middleware::from_fn(security_headers)).layer(tower_http::trace::TraceLayer::new_for_http())
 }
 
 #[cfg(test)]
@@ -465,9 +551,20 @@ mod tests {
     #[test]
     fn parses_alertmanager_timestamps() {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(parse_rfc3339("1970-01-01t00:00:00z"), Some(0.0));
         assert_eq!(parse_rfc3339("2024-01-02T03:04:05Z"), Some(1_704_164_645.0));
         let frac = parse_rfc3339("2024-01-02T03:04:05.5+01:00").unwrap();
         assert!((frac - (1_704_164_645.5 - 3600.0)).abs() < 1e-9);
-        assert_eq!(parse_rfc3339("yesterday"), None);
+        for bad in [
+            "yesterday",
+            "2024-13-01T00:00:00Z",
+            "2024-02-30T00:00:00Z",
+            "2024-01-01T25:00:00Z",
+            "2024-01-01T00:00:NaNZ",
+            "999999999-01-01T00:00:00Z",
+            "2024-01-01-extraT00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
     }
 }

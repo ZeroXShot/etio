@@ -109,6 +109,8 @@ pub struct Engine {
     started: Option<i64>,
     /// Newest telemetry timestamp seen (not persisted).
     latest: i64,
+    /// Last timestamp when stale counter streams were swept (cooldown against O(N^2) churn).
+    last_counter_sweep: i64,
     /// After a restore, windows up to this one are recorded as gaps.
     recovery_until: Option<i64>,
     stats: EngineStats,
@@ -123,6 +125,12 @@ impl std::fmt::Debug for Engine {
 /// How long dependency edges and entry points stay in the graph after they
 /// were last observed.
 const GRAPH_TTL_WINDOWS: i64 = 360;
+/// Hard cap on distinct services tracked with independent Drain template miners.
+const MAX_DRAIN_SERVICES: usize = 4_096;
+/// Hard cap on live edges tracked in memory.
+const MAX_GRAPH_EDGES: usize = 50_000;
+/// Hard cap on tracked entry points.
+const MAX_ENTRY_POINTS: usize = 4_096;
 
 /// Version of the snapshot format.
 pub const SNAPSHOT_FORMAT: u32 = 2;
@@ -175,6 +183,9 @@ pub enum RestoreError {
     /// The configuration itself is invalid.
     #[error(transparent)]
     Config(#[from] ConfigError),
+    /// The snapshot failed internal structural validation.
+    #[error("corrupted snapshot: {0}")]
+    Corrupted(String),
 }
 
 impl Engine {
@@ -203,6 +214,7 @@ impl Engine {
             now: i64::MIN,
             started: None,
             latest: i64::MIN,
+            last_counter_sweep: i64::MIN,
             recovery_until: None,
             stats: EngineStats::default(),
             res,
@@ -244,6 +256,7 @@ impl Engine {
         if snap.resolution != engine.res.as_nanos() {
             return Err(RestoreError::Resolution { found: snap.resolution, expected: engine.res.as_nanos() });
         }
+        snap.store.validate().map_err(RestoreError::Corrupted)?;
         if let Some(last) = snap.store.last_window() {
             engine.aggregator.start_at(last + 1);
             // Data that was in flight when the snapshot was taken is lost: the
@@ -402,9 +415,13 @@ impl Engine {
             return None;
         }
         if !self.counters.contains_key(&stream) && self.counters.len() >= self.cfg.limits.max_streams {
-            // Forget streams that have been silent for the whole retention.
-            let horizon = ts.saturating_sub(duration_nanos(self.cfg.retention));
-            self.counters.retain(|_, c| c.ts >= horizon);
+            // Rate-limit sweeps to at most once per resolution window so an
+            // adversarial stream flood cannot force O(max_streams) scans per point.
+            if ts >= self.last_counter_sweep.saturating_add(self.res.as_nanos()) {
+                self.last_counter_sweep = ts;
+                let horizon = ts.saturating_sub(duration_nanos(self.cfg.retention));
+                self.counters.retain(|_, c| c.ts >= horizon);
+            }
             if self.counters.len() >= self.cfg.limits.max_streams {
                 return None;
             }
@@ -436,11 +453,15 @@ impl Engine {
             self.mark_started(l.ts);
             self.stats.logs += 1;
             let drain_cfg = self.cfg.drain;
-            let drain = self.drains.entry(l.service).or_insert_with(|| Drain::new(drain_cfg));
-            let m = drain.add(l.body, l.ts);
-            let first_seen = drain.cluster(m.cluster).map_or(l.ts, |c| c.first_seen);
-            let novel_after = self.started.unwrap_or(l.ts).saturating_add(warmup).max(l.ts.saturating_sub(horizon));
-            let novel = first_seen >= novel_after;
+            let novel = if self.drains.contains_key(&l.service) || self.drains.len() < MAX_DRAIN_SERVICES {
+                let drain = self.drains.entry(l.service).or_insert_with(|| Drain::new(drain_cfg));
+                let m = drain.add(l.body, l.ts);
+                let first_seen = drain.cluster(m.cluster).map_or(l.ts, |c| c.first_seen);
+                let novel_after = self.started.unwrap_or(l.ts).saturating_add(warmup).max(l.ts.saturating_sub(horizon));
+                first_seen >= novel_after
+            } else {
+                false
+            };
             let severity = l.severity.unwrap_or_else(|| Severity::classify(l.body));
             self.aggregator.add_log(l.service, l.ts, severity == Severity::Error, novel);
         }
@@ -563,7 +584,7 @@ impl Engine {
                 Fill::Zero,
                 st.error_origins as f64,
             );
-            if st.roots > 0 {
+            if st.roots > 0 && (self.entry_seen.contains_key(svc) || self.entry_seen.len() < MAX_ENTRY_POINTS) {
                 self.entry_seen.insert(svc.clone(), w);
             }
         }
@@ -586,15 +607,24 @@ impl Engine {
         // callee's own spans cannot see.
         let mut inbound: BTreeMap<&str, (u64, u64, etio_core::sketch::DDSketch)> = BTreeMap::new();
         for ((a, b), e) in &s.edges {
-            let info = self.edges.entry((a.clone(), b.clone())).or_insert(EdgeInfo { calls: 0, last_window: w });
-            info.calls += e.calls;
-            info.last_window = w;
+            if let Some(info) = self.edges.get_mut(&(a.clone(), b.clone())) {
+                info.calls += e.calls;
+                info.last_window = w;
+            } else if self.edges.len() < MAX_GRAPH_EDGES {
+                self.edges.insert((a.clone(), b.clone()), EdgeInfo { calls: e.calls, last_window: w });
+            }
             let acc = inbound.entry(b.as_str()).or_insert_with(|| (0, 0, e.duration.clone()));
             if acc.0 > 0 {
                 let _ = acc.2.merge(&e.duration);
             }
             acc.0 += e.calls;
             acc.1 += e.errors;
+        }
+        // Periodically prune expired graph edges and entry points so stale
+        // high-cardinality peers cannot accumulate indefinitely.
+        if self.stats.windows.is_multiple_of(60) {
+            self.edges.retain(|_, info| w.saturating_sub(info.last_window) <= GRAPH_TTL_WINDOWS);
+            self.entry_seen.retain(|_, last| w.saturating_sub(*last) <= GRAPH_TTL_WINDOWS);
         }
         #[allow(clippy::cast_precision_loss)]
         for (callee, (calls, errors, sketch)) in inbound {
@@ -781,7 +811,7 @@ impl Engine {
         let start_w = self.res.window_of(Timestamp(start)).0;
         let reference = i64::try_from(self.cfg.windows(self.cfg.incident.reference)).unwrap_or(i64::MAX);
         let cap = i64::try_from(self.store.capacity()).unwrap_or(i64::MAX);
-        let from = (start_w - reference).max(last - cap + 1);
+        let from = start_w.saturating_sub(reference).max(last.saturating_sub(cap).saturating_add(1));
         let to = last;
         if from >= start_w || start_w > to {
             return Err(RcaError::AnomalyTime(Timestamp(start).as_secs_f64()));

@@ -80,6 +80,16 @@ impl SortedWindow {
         self.sorted.len() == self.capacity
     }
 
+    /// Whether the internal structure is consistent (used after snapshot restore).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.capacity > 0
+            && self.order.len() == self.sorted.len()
+            && self.sorted.len() <= self.capacity
+            && self.sorted.iter().all(|v| v.is_finite())
+            && self.sorted.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le())
+    }
+
     /// Maximum number of values held.
     #[must_use]
     pub const fn capacity(&self) -> usize {

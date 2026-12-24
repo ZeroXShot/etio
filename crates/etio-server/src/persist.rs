@@ -20,12 +20,25 @@ use anyhow::{Context, bail};
 use etio_engine::{EngineSnapshot, Event, Incident};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 
 use crate::actor::EngineHandle;
 
 const MAGIC: &[u8; 8] = b"ETIOSNAP";
 const CONTAINER_VERSION: u32 = 1;
 const SCHEMA_VERSION: i32 = 1;
+/// Hard ceiling on uncompressed snapshot size (512 MiB), defending against LZ4
+/// decompression bombs in tampered snapshot files.
+const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: usize = 512 << 20;
+
+#[cfg(unix)]
+fn restrict_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file(_path: &Path) {}
 
 /// Serialises a snapshot to `path` atomically. Returns the file size.
 ///
@@ -44,10 +57,12 @@ pub fn write_snapshot(path: &Path, snap: &EngineSnapshot) -> anyhow::Result<usiz
     let tmp = path.with_extension("tmp");
     {
         let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        restrict_file(&tmp);
         f.write_all(&buf)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path).with_context(|| format!("renaming snapshot into {}", path.display()))?;
+    restrict_file(path);
     if let Some(dir) = path.parent()
         && let Ok(d) = std::fs::File::open(dir)
     {
@@ -75,9 +90,17 @@ pub fn read_snapshot(path: &Path) -> anyhow::Result<Option<EngineSnapshot>> {
     }
     let len = usize::try_from(u64::from_le_bytes(buf[12..20].try_into()?))?;
     let crc = u32::from_le_bytes(buf[20..24].try_into()?);
-    let payload = buf.get(24..24 + len).context("snapshot is truncated")?;
+    let end = 24usize.checked_add(len).context("snapshot length overflows")?;
+    let payload = buf.get(24..end).context("snapshot is truncated")?;
     if crc32fast::hash(payload) != crc {
         bail!("snapshot checksum mismatch (corrupted file)");
+    }
+    if payload.len() < 4 {
+        bail!("snapshot payload is truncated");
+    }
+    let uncompressed = u32::from_le_bytes(payload[..4].try_into()?) as usize;
+    if uncompressed > MAX_SNAPSHOT_UNCOMPRESSED_BYTES {
+        bail!("snapshot uncompressed size {uncompressed} exceeds the {MAX_SNAPSHOT_UNCOMPRESSED_BYTES}-byte limit");
     }
     let raw = lz4_flex::decompress_size_prepended(payload).context("decompressing snapshot")?;
     Ok(Some(postcard::from_bytes(&raw).context("decoding snapshot")?))
@@ -115,9 +138,13 @@ impl Store {
     /// Fails if the directory or database cannot be created or migrated.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let conn = Connection::open(dir.join("etio.sqlite")).context("opening the incident database")?;
+        let db_path = dir.join("etio.sqlite");
+        let conn = Connection::open(&db_path).context("opening the incident database")?;
+        restrict_file(&db_path);
+        conn.pragma_update(None, "busy_timeout", 5_000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             bail!("database schema {version} is newer than this server ({SCHEMA_VERSION})");
@@ -235,7 +262,7 @@ pub async fn snapshot_now(handle: &EngineHandle, store: &Store) -> anyhow::Resul
 }
 
 /// Background task: periodic snapshots, and every incident event persisted.
-pub async fn run(handle: EngineHandle, store: Arc<Store>, interval: Duration) {
+pub async fn run(handle: EngineHandle, store: Arc<Store>, interval: Duration, mut shutdown: watch::Receiver<bool>) {
     let mut events = handle.subscribe();
     let mut ticker = tokio::time::interval(interval);
     ticker.tick().await;
@@ -247,21 +274,32 @@ pub async fn run(handle: EngineHandle, store: Arc<Store>, interval: Duration) {
                 }
             }
             ev = events.recv() => match ev {
-                Ok(event) => {
-                    let incident = match &*event {
-                        Event::IncidentOpened { incident } | Event::IncidentAnalyzed { incident } | Event::IncidentResolved { incident } => incident,
-                    };
-                    let store = store.clone();
-                    let incident = incident.clone();
-                    let r = tokio::task::spawn_blocking(move || store.upsert_incident(&incident)).await;
-                    if !matches!(r, Ok(Ok(()))) {
-                        tracing::warn!("failed to persist incident");
-                    }
-                }
+                Ok(event) => persist_event(&store, &event).await,
                 Err(RecvError::Lagged(n)) => tracing::warn!(missed = n, "persistence fell behind the event stream"),
                 Err(RecvError::Closed) => break,
+            },
+            _ = shutdown.changed() => {
+                // Flush any incident events already queued in the broadcast channel.
+                while let Ok(event) = events.try_recv() {
+                    persist_event(&store, &event).await;
+                }
+                break;
             }
         }
+    }
+}
+
+async fn persist_event(store: &Arc<Store>, event: &Event) {
+    let incident = match event {
+        Event::IncidentOpened { incident }
+        | Event::IncidentAnalyzed { incident }
+        | Event::IncidentResolved { incident } => incident,
+    };
+    let store = store.clone();
+    let incident = incident.clone();
+    let r = tokio::task::spawn_blocking(move || store.upsert_incident(&incident)).await;
+    if !matches!(r, Ok(Ok(()))) {
+        tracing::warn!("failed to persist incident");
     }
 }
 
@@ -288,6 +326,27 @@ mod tests {
         assert!(read_snapshot(&path).unwrap_err().to_string().contains("checksum"));
         std::fs::write(&path, b"garbage").unwrap();
         assert!(read_snapshot(&path).is_err());
+
+        // Length overflow and LZ4 uncompressed-size bomb must be rejected cleanly.
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(MAGIC);
+        overflow.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
+        overflow.extend_from_slice(&u64::MAX.to_le_bytes());
+        overflow.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &overflow).unwrap();
+        assert!(read_snapshot(&path).is_err());
+
+        let mut bomb_payload = Vec::new();
+        bomb_payload.extend_from_slice(&(u32::MAX).to_le_bytes());
+        bomb_payload.extend_from_slice(&[0u8; 16]);
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(MAGIC);
+        bomb.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
+        bomb.extend_from_slice(&(bomb_payload.len() as u64).to_le_bytes());
+        bomb.extend_from_slice(&crc32fast::hash(&bomb_payload).to_le_bytes());
+        bomb.extend_from_slice(&bomb_payload);
+        std::fs::write(&path, &bomb).unwrap();
+        assert!(read_snapshot(&path).unwrap_err().to_string().contains("limit"));
     }
 
     #[test]

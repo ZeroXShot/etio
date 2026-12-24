@@ -31,6 +31,12 @@ pub enum SketchError {
 /// counted as zeros. One nanosecond when values are durations in nanoseconds.
 const MIN_INDEXABLE: f64 = 1.0;
 
+/// Hard upper bound on bucket count accepted during construction or deserialisation,
+/// preventing memory exhaustion from untrusted sketches.
+pub const MAX_BINS_LIMIT: usize = 65_536;
+const MIN_ALPHA: f64 = 1e-4;
+const MAX_ALPHA: f64 = 0.999;
+
 /// A DDSketch over non-negative values.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "Repr", into = "Repr")]
@@ -73,7 +79,8 @@ impl From<DDSketch> for Repr {
             None => (0, Vec::new()),
             Some(first) => {
                 let last = s.bins.iter().rposition(|&c| c > 0).unwrap_or(first);
-                (s.offset + i32::try_from(first).unwrap_or(0), s.bins[first..=last].to_vec())
+                let delta = i32::try_from(first).unwrap_or(i32::MAX);
+                (s.offset.saturating_add(delta), s.bins[first..=last].to_vec())
             }
         };
         Self {
@@ -93,20 +100,21 @@ impl From<DDSketch> for Repr {
 
 impl From<Repr> for DDSketch {
     fn from(r: Repr) -> Self {
-        let alpha = if r.alpha > 0.0 && r.alpha < 1.0 { r.alpha } else { 0.01 };
+        let alpha = if r.alpha.is_finite() && r.alpha >= MIN_ALPHA && r.alpha <= MAX_ALPHA { r.alpha } else { 0.01 };
         let gamma = (1.0 + alpha) / (1.0 - alpha);
+        let max_bins = (r.max_bins as usize).clamp(1, MAX_BINS_LIMIT);
         let mut s = Self {
             alpha,
             gamma,
             inv_ln_gamma: 1.0 / gamma.ln(),
-            max_bins: (r.max_bins as usize).max(1),
+            max_bins,
             offset: r.offset,
             bins: r.bins,
             zero_count: r.zero_count,
             count: r.count,
-            sum: r.sum,
-            min: r.min,
-            max: r.max,
+            sum: if r.sum.is_finite() { r.sum } else { 0.0 },
+            min: if r.min.is_finite() { r.min } else { f64::INFINITY },
+            max: if r.max.is_finite() { r.max } else { f64::NEG_INFINITY },
             collapsed: r.collapsed,
         };
         // Never trust a deserialised sketch to respect its own budget.
@@ -136,7 +144,7 @@ impl DDSketch {
             alpha,
             gamma,
             inv_ln_gamma: 1.0 / gamma.ln(),
-            max_bins: max_bins.max(1),
+            max_bins: max_bins.clamp(1, MAX_BINS_LIMIT),
             offset: 0,
             bins: Vec::new(),
             zero_count: 0,
@@ -191,34 +199,68 @@ impl DDSketch {
     }
 
     /// Returns the position of bucket `idx` in `bins`, growing (and, if
-    /// necessary, collapsing) the store.
+    /// necessary, collapsing) the store without ever allocating more than
+    /// `max_bins` buckets.
     fn slot_for(&mut self, idx: i32) -> usize {
         if self.bins.is_empty() {
             self.offset = idx;
             self.bins.push(0);
             return 0;
         }
+        let max_bins = self.max_bins;
         if idx < self.offset {
             if self.collapsed_floor().is_some_and(|floor| idx <= floor) {
                 return 0;
             }
-            let grow = usize::try_from(i64::from(self.offset) - i64::from(idx)).unwrap_or(0);
-            let mut new_bins = vec![0; grow];
-            new_bins.extend_from_slice(&self.bins);
-            self.bins = new_bins;
-            self.offset = idx;
+            let diff = i64::from(self.offset) - i64::from(idx);
+            let spare = max_bins.saturating_sub(self.bins.len());
+            if diff <= spare as i64 {
+                let grow = usize::try_from(diff).unwrap_or(0);
+                let mut new_bins = vec![0; grow + self.bins.len()];
+                new_bins[grow..].copy_from_slice(&self.bins);
+                self.bins = new_bins;
+                self.offset = idx;
+                return 0;
+            }
+            // Growing all the way down to `idx` would exceed `max_bins`, so
+            // collapsing would fold `idx` into bucket 0 after using all spare slots.
+            if spare > 0 {
+                let mut new_bins = vec![0; max_bins];
+                new_bins[spare..].copy_from_slice(&self.bins);
+                self.bins = new_bins;
+                self.offset = self.offset.saturating_sub(i32::try_from(spare).unwrap_or(i32::MAX));
+            }
+            self.collapsed = true;
+            return 0;
         }
-        let pos = usize::try_from(i64::from(idx) - i64::from(self.offset)).unwrap_or(0);
-        if pos >= self.bins.len() {
+        let dist = i64::from(idx) - i64::from(self.offset);
+        if dist < self.bins.len() as i64 {
+            return usize::try_from(dist).unwrap_or(0);
+        }
+        if dist < max_bins as i64 {
+            let pos = usize::try_from(dist).unwrap_or(0);
             self.bins.resize(pos + 1, 0);
+            return pos;
         }
-        if self.bins.len() > self.max_bins {
-            self.enforce_budget();
-            // The target may have been folded into the lowest bucket.
-            let pos = i64::from(idx) - i64::from(self.offset);
-            return usize::try_from(pos.max(0)).unwrap_or(0);
+        // `idx` lies past `offset + max_bins - 1`: collapse low buckets directly
+        // into a `max_bins`-sized window ending at `idx`.
+        let shift = dist + 1 - max_bins as i64;
+        let new_offset = idx.saturating_sub(i32::try_from(max_bins - 1).unwrap_or(i32::MAX));
+        if shift >= self.bins.len() as i64 {
+            let folded: u64 = self.bins.iter().sum();
+            self.bins.clear();
+            self.bins.resize(max_bins, 0);
+            self.bins[0] = folded;
+        } else {
+            let s = usize::try_from(shift).unwrap_or(0);
+            let folded: u64 = self.bins[..=s].iter().sum();
+            self.bins.drain(..s);
+            self.bins[0] = folded;
+            self.bins.resize(max_bins, 0);
         }
-        pos
+        self.offset = new_offset;
+        self.collapsed = true;
+        max_bins - 1
     }
 
     /// If the lowest bucket has absorbed collapsed buckets, its index.
@@ -235,7 +277,7 @@ impl DDSketch {
         let folded: u64 = self.bins[..=excess].iter().sum();
         self.bins.drain(..excess);
         self.bins[0] = folded;
-        self.offset += i32::try_from(excess).unwrap_or(i32::MAX);
+        self.offset = self.offset.saturating_add(i32::try_from(excess).unwrap_or(i32::MAX));
         self.collapsed = true;
     }
 
@@ -251,8 +293,8 @@ impl DDSketch {
         if other.count == 0 {
             return Ok(());
         }
-        self.count += other.count;
-        self.zero_count += other.zero_count;
+        self.count = self.count.saturating_add(other.count);
+        self.zero_count = self.zero_count.saturating_add(other.zero_count);
         self.sum += other.sum;
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
@@ -261,9 +303,9 @@ impl DDSketch {
             if c == 0 {
                 continue;
             }
-            let idx = other.offset + i32::try_from(i).unwrap_or(i32::MAX);
+            let idx = other.offset.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
             let slot = self.slot_for(idx);
-            self.bins[slot] += c;
+            self.bins[slot] = self.bins[slot].saturating_add(c);
         }
         Ok(())
     }
@@ -342,7 +384,7 @@ impl DDSketch {
         for (i, &c) in self.bins.iter().enumerate() {
             seen += c;
             if seen > rank {
-                let idx = self.offset + i32::try_from(i).unwrap_or(i32::MAX);
+                let idx = self.offset.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
                 return self.value_of(idx).clamp(self.min, self.max);
             }
         }
@@ -476,6 +518,35 @@ mod tests {
         assert_eq!(s, back);
         assert!((back.quantile(0.5) - s.quantile(0.5)).abs() < 1e-12);
         assert!(bytes.len() < 1500, "{} bytes", bytes.len());
+    }
+
+    #[test]
+    fn extreme_range_and_untrusted_repr_stay_within_budget() {
+        let mut s = DDSketch::new(0.01, 64).unwrap();
+        s.add(1.0);
+        s.add(1e300);
+        assert!(s.bucket_count() <= 64);
+        assert!(s.is_collapsed());
+        assert_eq!(s.count(), 2);
+
+        // Crafted Repr with pathological alpha and max_bins must be clamped.
+        let crafted = Repr {
+            alpha: 1e-12,
+            max_bins: u32::MAX,
+            offset: -1_000_000_000,
+            bins: vec![1],
+            zero_count: 0,
+            count: 1,
+            sum: f64::NAN,
+            min: 1.0,
+            max: 1.0,
+            collapsed: false,
+        };
+        let mut back = DDSketch::from(crafted);
+        assert!(back.max_bins <= MAX_BINS_LIMIT);
+        assert!(back.alpha >= MIN_ALPHA);
+        back.add(1e12);
+        assert!(back.bucket_count() <= MAX_BINS_LIMIT);
     }
 
     #[test]

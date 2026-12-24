@@ -44,6 +44,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 prometheus-client = "0.25"
 crossbeam-channel = "0.5"
 flate2 = "1.1"
+zstd = "0.13"
+zeroize = "1.9"
 anyhow = "1.0"
 rusqlite = { version = "0.40", features = ["bundled"] }
 postcard = { version = "1.1", features = ["use-std"] }

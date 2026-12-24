@@ -152,6 +152,10 @@ pub struct MetricStats {
     pub streams: Vec<u64>,
 }
 
+/// Maximum distinct stream identifiers retained per metric per window,
+/// preventing quadratic scans or unbounded memory on high-cardinality labels.
+const MAX_STREAMS_PER_WINDOW: usize = 4_096;
+
 impl MetricStats {
     fn new(agg: MetricAgg) -> Self {
         Self { agg, sum: 0.0, count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, streams: Vec::new() }
@@ -163,6 +167,7 @@ impl MetricStats {
         self.min = self.min.min(v);
         self.max = self.max.max(v);
         if self.agg == MetricAgg::StreamRate
+            && self.streams.len() < MAX_STREAMS_PER_WINDOW
             && let Err(i) = self.streams.binary_search(&stream)
         {
             self.streams.insert(i, stream);
@@ -175,6 +180,9 @@ impl MetricStats {
         self.min = self.min.min(o.min);
         self.max = self.max.max(o.max);
         for &s in &o.streams {
+            if self.streams.len() >= MAX_STREAMS_PER_WINDOW {
+                break;
+            }
             if let Err(i) = self.streams.binary_search(&s) {
                 self.streams.insert(i, s);
             }
@@ -313,7 +321,7 @@ impl Aggregator {
             self.stats.late += 1;
             return None;
         }
-        if w - floor > self.max_open_windows {
+        if w.saturating_sub(floor) > self.max_open_windows {
             self.stats.future += 1;
             return None;
         }
@@ -376,13 +384,26 @@ impl Aggregator {
 
     /// Seals every window strictly before `until` (including windows in which
     /// nothing happened, so consumers see a gap-free sequence).
+    ///
+    /// If the clock jumped forward by more than `max_open_windows` (for
+    /// example after a client sent a stale historical timestamp before the
+    /// first real tick), empty intervening windows beyond the bound are
+    /// fast-forwarded instead of materialising millions of empty summaries.
     pub fn seal_before(&mut self, until: i64, interner: &Interner) -> Vec<WindowSummary> {
         let Some(mut w) = self.next_to_seal else { return Vec::new() };
+        if until <= w {
+            return Vec::new();
+        }
+        if until.saturating_sub(w) > self.max_open_windows {
+            let jump_to = until.saturating_sub(self.max_open_windows);
+            self.open.retain(|&k, _| k >= jump_to);
+            w = jump_to;
+        }
         let mut out = Vec::new();
         while w < until {
             let p = self.open.remove(&w).unwrap_or_default();
             out.push(resolve(w, p, interner));
-            w += 1;
+            w = w.saturating_add(1);
             self.stats.sealed += 1;
         }
         self.next_to_seal = Some(w);
@@ -444,6 +465,17 @@ mod tests {
         a.add_visit(&visit(&i, "a", 0, 1, false));
         a.add_visit(&visit(&i, "a", 1_000 * SEC, 1, false));
         assert_eq!(a.stats().future, 1);
+    }
+
+    #[test]
+    fn huge_clock_jump_does_not_oom_on_seal() {
+        let i = Interner::default();
+        let mut a = Aggregator::new(Resolution::from_secs(10), 32);
+        // Simulate an adversarial 1970 span followed by a 2026 clock tick.
+        a.add_visit(&visit(&i, "a", SEC, 1, false));
+        let sealed = a.seal_before(179_800_000, &i);
+        assert!(sealed.len() <= 32, "sealed {} windows", sealed.len());
+        assert_eq!(sealed.last().unwrap().window, 179_799_999);
     }
 
     #[test]

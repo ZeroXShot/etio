@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "etio-analysis"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "etio-core",
  "postcard",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "etio-core"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "foldhash 0.2.0",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "etio-engine"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "etio-analysis",
  "etio-core",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "etio-otlp"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "criterion",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "etio-pipeline"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "etio-core",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "etio-py"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "etio-analysis",
  "etio-core",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "etio-server"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -762,11 +762,13 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]
 name = "etio-sim"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "etio-analysis",
  "etio-core",

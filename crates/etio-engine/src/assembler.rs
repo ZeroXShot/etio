@@ -89,7 +89,7 @@ impl TraceAssembler {
         buf.last_arrival = buf.last_arrival.max(now);
         self.buffered += 1;
         if fresh {
-            self.deadlines.push(Reverse((now + self.timeout, id)));
+            self.deadlines.push(Reverse((now.saturating_add(self.timeout), id)));
         }
         if buf.spans.len() >= self.max_spans_per_trace {
             let spans = std::mem::take(&mut buf.spans);
@@ -97,6 +97,7 @@ impl TraceAssembler {
             self.traces.remove(&id);
             self.stats.oversized += 1;
             released.push(spans);
+            self.maybe_compact_deadlines();
         }
         while self.buffered > self.max_spans {
             match self.pop_oldest() {
@@ -108,6 +109,16 @@ impl TraceAssembler {
             }
         }
         released
+    }
+
+    /// Rebuilds the deadline heap when stale entries accumulate (for example
+    /// under repeated oversized traces), keeping heap memory bounded by `traces`.
+    fn maybe_compact_deadlines(&mut self) {
+        if self.deadlines.len() > self.traces.len().saturating_mul(2).saturating_add(1024) {
+            let timeout = self.timeout;
+            self.deadlines =
+                self.traces.iter().map(|(&id, buf)| Reverse((buf.last_arrival.saturating_add(timeout), id))).collect();
+        }
     }
 
     /// Releases the trace with the earliest valid deadline.
@@ -130,7 +141,7 @@ impl TraceAssembler {
             }
             self.deadlines.pop();
             let Some(buf) = self.traces.get(&id) else { continue }; // stale entry
-            let due = buf.last_arrival + self.timeout;
+            let due = buf.last_arrival.saturating_add(self.timeout);
             if due > now {
                 // New spans arrived since this deadline was set: re-arm.
                 self.deadlines.push(Reverse((due, id)));

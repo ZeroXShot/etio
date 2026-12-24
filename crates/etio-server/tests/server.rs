@@ -120,18 +120,42 @@ async fn otlp_http_encodings_and_errors() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["content-type"], "application/x-protobuf");
 
-    // Gzip-compressed protobuf.
+    // Gzip-compressed protobuf (case-insensitive Content-Encoding).
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(&body).unwrap();
     let r = http
         .post(format!("{base}/v1/traces"))
         .header("content-type", "application/x-protobuf")
-        .header("content-encoding", "gzip")
+        .header("content-encoding", "GZIP")
         .body(gz.finish().unwrap())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+
+    // Zstd-compressed protobuf.
+    let zstd_body = zstd::stream::encode_all(body.as_slice(), 1).unwrap();
+    let r = http
+        .post(format!("{base}/v1/traces"))
+        .header("content-type", "application/x-protobuf")
+        .header("content-encoding", "zstd")
+        .body(zstd_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // A zstd bomb: 4 MiB of zeros exceed the 1 MiB decompressed limit.
+    let zstd_bomb = zstd::stream::encode_all(vec![0u8; 4 << 20].as_slice(), 3).unwrap();
+    let r = http
+        .post(format!("{base}/v1/logs"))
+        .header("content-type", "application/x-protobuf")
+        .header("content-encoding", "zstd")
+        .body(zstd_bomb)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
 
     // JSON with an invalid span (partial success).
     let json = serde_json::json!({"resourceSpans": [{"scopeSpans": [{"spans": [

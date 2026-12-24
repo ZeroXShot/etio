@@ -39,6 +39,10 @@ impl Sym {
 /// Text used for [`Sym::OVERFLOW`] when a symbol is resolved.
 pub const OVERFLOW_TEXT: &str = "<overflow>";
 
+/// Maximum byte length of a single interned string. Longer untrusted strings
+/// are folded into [`Sym::OVERFLOW`] to bound memory even below the symbol cap.
+pub const MAX_SYMBOL_BYTES: usize = 4_096;
+
 const SHARDS: usize = 16;
 
 struct Shard {
@@ -51,6 +55,8 @@ pub struct Interner {
     shards: [RwLock<Shard>; SHARDS],
     strings: RwLock<Vec<Arc<str>>>,
     capacity: usize,
+    max_bytes: usize,
+    stored_bytes: AtomicU64,
     overflowed: AtomicU64,
 }
 
@@ -75,11 +81,15 @@ impl Interner {
     /// (including the two reserved symbols).
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(2);
+        let max_bytes = cap.saturating_mul(64).max(64 * 1024);
         let this = Self {
             hasher: FixedState::with_seed(0x6574_696f_5f73_796d),
             shards: std::array::from_fn(|_| RwLock::new(Shard { table: HashTable::new() })),
             strings: RwLock::new(Vec::new()),
-            capacity: capacity.max(2),
+            capacity: cap,
+            max_bytes,
+            stored_bytes: AtomicU64::new(0),
             overflowed: AtomicU64::new(0),
         };
         let empty = this.insert_new("", this.hash(""));
@@ -108,8 +118,12 @@ impl Interner {
     }
 
     /// Interns a string, returning its symbol, or [`Sym::OVERFLOW`] if the
-    /// interner is full.
+    /// interner is full or the string exceeds [`MAX_SYMBOL_BYTES`].
     pub fn intern(&self, s: &str) -> Sym {
+        if s.len() > MAX_SYMBOL_BYTES {
+            self.overflowed.fetch_add(1, Ordering::Relaxed);
+            return Sym::OVERFLOW;
+        }
         if let Some(sym) = self.get(s) {
             return sym;
         }
@@ -129,11 +143,13 @@ impl Interner {
         if let Some(&(_, sym)) = shard.table.find(hash, |&(h, sym)| h == hash && &*strings[sym.index()] == s) {
             return Some(sym);
         }
-        if strings.len() >= self.capacity {
+        let used = usize::try_from(self.stored_bytes.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        if strings.len() >= self.capacity || used.saturating_add(s.len()) > self.max_bytes {
             return None;
         }
         let sym = Sym(u32::try_from(strings.len()).ok()?);
         strings.push(Arc::from(s));
+        self.stored_bytes.fetch_add(s.len() as u64, Ordering::Relaxed);
         shard.table.insert_unique(hash, (hash, sym), |&(h, _)| h);
         Some(sym)
     }
@@ -193,6 +209,15 @@ mod tests {
         assert_eq!(&*i.resolve(b), "cart");
         assert_eq!(i.get("cart"), Some(b));
         assert_eq!(i.get("missing"), None);
+    }
+
+    #[test]
+    fn oversized_strings_fold_to_overflow() {
+        let i = Interner::with_capacity(64);
+        let huge = "a".repeat(MAX_SYMBOL_BYTES + 1);
+        assert_eq!(i.intern(&huge), Sym::OVERFLOW);
+        assert_eq!(i.overflowed(), 1);
+        assert_eq!(i.len(), 2);
     }
 
     #[test]

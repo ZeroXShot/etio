@@ -161,6 +161,13 @@ struct EdgeState {
     last_seen: i64,
 }
 
+/// Maximum distinct edges tracked by a collector, preventing unbounded growth
+/// from forged or misconfigured edge identifiers.
+const MAX_EDGES: usize = 1_024;
+/// Maximum windows ahead of `next_window` buffered by a collector before
+/// rejecting far-future summaries as clock errors.
+const MAX_PENDING_WINDOWS: i64 = 1_024;
+
 /// Counters of a [`Collector`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectorStats {
@@ -276,9 +283,9 @@ impl Collector {
     /// Returns 0 for a new epoch.
     pub fn hello(&mut self, edge: &str, epoch: u64, first_seq: u64, now: i64) -> u64 {
         let known = self.edges.contains_key(edge);
-        let resume = self.touch(edge, epoch, now);
+        let Some(resume) = self.touch(edge, epoch, now) else { return 0 };
         let Some(st) = self.edges.get_mut(edge) else { return resume };
-        if epoch != st.epoch || first_seq <= resume + 1 {
+        if epoch != st.epoch || first_seq <= resume.saturating_add(1) {
             return resume;
         }
         if known {
@@ -288,8 +295,15 @@ impl Collector {
         st.last_seq
     }
 
-    fn touch(&mut self, edge: &str, epoch: u64, now: i64) -> u64 {
+    fn touch(&mut self, edge: &str, epoch: u64, now: i64) -> Option<u64> {
         self.started_at.get_or_insert(now);
+        if !self.edges.contains_key(edge) && self.edges.len() >= MAX_EDGES {
+            let liveness = self.liveness;
+            self.edges.retain(|_, st| now.saturating_sub(st.last_seen) <= liveness);
+            if self.edges.len() >= MAX_EDGES {
+                return None;
+            }
+        }
         let st = self.edges.entry(edge.to_owned()).or_insert(EdgeState {
             epoch,
             last_seq: 0,
@@ -300,13 +314,15 @@ impl Collector {
             *st = EdgeState { epoch, last_seq: 0, high_window: st.high_window, last_seen: now };
         }
         st.last_seen = now;
-        if epoch == st.epoch { st.last_seq } else { 0 }
+        Some(if epoch == st.epoch { st.last_seq } else { 0 })
     }
 
     /// Offers a sequenced summary from an edge.
     pub fn accept(&mut self, edge: &str, epoch: u64, seq: u64, summary: WindowSummary, now: i64) -> Accept {
-        let resume = self.touch(edge, epoch, now);
-        let st = self.edges.get_mut(edge).unwrap_or_else(|| unreachable!("registered by hello"));
+        let Some(resume) = self.touch(edge, epoch, now) else {
+            return Accept::Stale;
+        };
+        let st = self.edges.get_mut(edge).unwrap_or_else(|| unreachable!("registered by touch"));
         if epoch < st.epoch {
             self.stats.stale_epoch += 1;
             return Accept::Stale;
@@ -315,15 +331,20 @@ impl Collector {
             self.stats.duplicates += 1;
             return Accept::Ack(resume);
         }
-        if seq != resume + 1 {
+        if seq != resume.saturating_add(1) {
             self.stats.gaps += 1;
             return Accept::Gap(resume);
         }
         st.last_seq = seq;
-        st.high_window = Some(st.high_window.map_or(summary.window, |h| h.max(summary.window)));
         if self.next_window.is_some_and(|n| summary.window < n) {
+            st.high_window = Some(st.high_window.map_or(summary.window, |h| h.max(summary.window)));
+            self.stats.late += 1;
+        } else if self.next_window.is_some_and(|n| summary.window.saturating_sub(n) > MAX_PENDING_WINDOWS) {
+            // Far-future window: acknowledge the sequence to avoid stalling the
+            // stream, but do not advance the frontier or allocate unbounded pending slots.
             self.stats.late += 1;
         } else {
+            st.high_window = Some(st.high_window.map_or(summary.window, |h| h.max(summary.window)));
             let w = summary.window;
             match self.pending.get_mut(&w) {
                 Some(p) => p.merge(&summary),
@@ -349,11 +370,17 @@ impl Collector {
         let live_watermark = self
             .edges
             .values()
-            .filter(|e| now - e.last_seen <= self.liveness)
+            .filter(|e| now.saturating_sub(e.last_seen) <= self.liveness)
             .map(|e| e.high_window.unwrap_or(i64::MIN))
             .min();
         // The newest data any edge has reported: event time's frontier.
         let frontier = self.edges.values().filter_map(|e| e.high_window).max();
+        if let Some(f) = frontier
+            && f.saturating_sub(next) > MAX_PENDING_WINDOWS
+        {
+            next = f.saturating_sub(MAX_PENDING_WINDOWS);
+            self.pending.retain(|&k, _| k >= next);
+        }
         let lag = self.deadline.div_euclid(self.resolution).max(1);
         loop {
             let reported = live_watermark.is_some_and(|w| w >= next);
@@ -366,7 +393,7 @@ impl Collector {
                 self.stats.deadline_releases += 1;
             }
             out.push(self.pending.remove(&next).unwrap_or_else(|| WindowSummary::empty(next)));
-            next += 1;
+            next = next.saturating_add(1);
         }
         self.next_window = Some(next);
         out

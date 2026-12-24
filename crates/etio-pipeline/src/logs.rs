@@ -90,10 +90,18 @@ pub struct Drain {
     evicted: u64,
 }
 
-/// Whether a token is a variable (number, identifier, address, ...).
+/// Maximum byte length of a constant token stored in templates or tree edges.
+/// Longer tokens (such as encoded blobs, JWTs or stack hashes) are treated as
+/// variables to bound memory on untrusted logs.
+pub const MAX_TOKEN_BYTES: usize = 128;
+
+/// Whether a token is a variable (number, identifier, address, oversized blob, ...).
 #[must_use]
 pub fn is_variable(token: &str) -> bool {
     let bytes = token.as_bytes();
+    if bytes.len() > MAX_TOKEN_BYTES {
+        return true;
+    }
     if bytes.iter().any(u8::is_ascii_digit) {
         return true;
     }

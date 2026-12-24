@@ -129,6 +129,7 @@ impl Running {
                 cluster::CoreService::new(collector.clone(), res, shutdown_rx.clone()),
                 cluster::ClusterAuth(cluster_token.map(Arc::new)),
                 grpc_tls,
+                cfg.limits.max_decompressed_bytes,
                 shutdown_rx.clone(),
             )?;
             bound.cluster = Some(local);
@@ -202,11 +203,13 @@ impl Running {
         }
 
         if let Some(store) = &store {
-            let (h, s, every) = (handle.clone(), store.clone(), cfg.storage.snapshot_interval);
-            tasks.push(tokio::spawn(persist::run(h, s, every)));
+            let (h, s, every, rx) = (handle.clone(), store.clone(), cfg.storage.snapshot_interval, shutdown_rx.clone());
+            tasks.push(tokio::spawn(persist::run(h, s, every, rx)));
         }
-        if role != Role::Edge {
-            notify::spawn(handle.clone(), cfg.notify.webhooks.clone())?;
+        if role != Role::Edge
+            && let Some(task) = notify::spawn(handle.clone(), cfg.notify.webhooks.clone(), shutdown_rx.clone())?
+        {
+            tasks.push(task);
         }
 
         Ok(Self { bound, engine: handle, shutdown, tasks, engine_thread, store })
@@ -219,9 +222,15 @@ impl Running {
     /// Fails if the final snapshot cannot be written.
     pub async fn stop(self) -> anyhow::Result<()> {
         let _ = self.shutdown.send(true);
-        for t in self.tasks {
-            t.abort();
-            let _ = t.await;
+        // Give listeners, persistence and notification tasks a bounded window
+        // to drain cleanly before force-aborting any straggler.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for mut t in self.tasks {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(rem, &mut t).await.is_err() {
+                t.abort();
+                let _ = t.await;
+            }
         }
         if let Some(store) = &self.store {
             match persist::snapshot_now(&self.engine, store).await {

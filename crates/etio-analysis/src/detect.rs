@@ -171,6 +171,16 @@ impl SeriesDetector {
         self.episode.is_some()
     }
 
+    /// Whether internal detector invariants hold (used after snapshot restore).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.baseline.is_valid()
+            && self.cfg.baseline_points > 0
+            && self.cfg.min_baseline > 0
+            && self.cfg.rel_floor.is_finite()
+            && self.cfg.rel_floor >= 0.0
+    }
+
     /// Number of finite values processed.
     #[must_use]
     pub const fn observed(&self) -> u64 {

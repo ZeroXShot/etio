@@ -15,6 +15,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use sha2::Sha256;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
 
 use crate::actor::EngineHandle;
 use crate::config::{Secret, Webhook};
@@ -22,6 +24,8 @@ use crate::metrics::DeliveryLabels;
 
 /// Number of attempts per delivery.
 const ATTEMPTS: u32 = 4;
+/// Maximum concurrent in-flight webhook deliveries.
+const MAX_CONCURRENT_DELIVERIES: usize = 32;
 
 #[derive(Serialize)]
 struct Payload<'a> {
@@ -55,9 +59,13 @@ impl Target {
 ///
 /// # Errors
 /// Fails at start-up if a secret file cannot be read.
-pub fn spawn(handle: EngineHandle, hooks: Vec<Webhook>) -> anyhow::Result<()> {
+pub fn spawn(
+    handle: EngineHandle,
+    hooks: Vec<Webhook>,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<Option<JoinHandle<()>>> {
     if hooks.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let targets: Vec<Arc<Target>> = hooks
         .into_iter()
@@ -66,17 +74,27 @@ pub fn spawn(handle: EngineHandle, hooks: Vec<Webhook>) -> anyhow::Result<()> {
             Ok(Arc::new(Target { hook, secret }))
         })
         .collect::<anyhow::Result<_>>()?;
-    let client = reqwest::Client::builder().user_agent(concat!("etio/", env!("CARGO_PKG_VERSION"))).build()?;
+    // Never follow HTTP redirects: prevents redirect-based SSRF and keeps
+    // HMAC-signed payloads from being forwarded to unexpected destinations.
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("etio/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_DELIVERIES));
     let mut events = handle.subscribe();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
-            let event = match events.recv().await {
-                Ok(e) => e,
-                Err(RecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "webhook delivery fell behind");
-                    continue;
-                }
-                Err(RecvError::Closed) => break,
+            let event = tokio::select! {
+                ev = events.recv() => match ev {
+                    Ok(e) => e,
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!(missed = n, "webhook delivery fell behind");
+                        continue;
+                    }
+                    Err(RecvError::Closed) => break,
+                },
+                _ = shutdown.changed() => break,
             };
             let (name, incident) = match &*event {
                 Event::IncidentOpened { incident } => ("opened", incident),
@@ -91,13 +109,21 @@ pub fn spawn(handle: EngineHandle, hooks: Vec<Webhook>) -> anyhow::Result<()> {
             let Ok(body) = serde_json::to_vec(&Payload { event: name, incident, summary }) else { continue };
             let body = Arc::new(body);
             for target in targets.iter().filter(|t| t.wants(name)) {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    tracing::warn!(url = %target.hook.url, "webhook concurrency limit reached; dropping delivery");
+                    handle.metrics().deliveries.get_or_create(&DeliveryLabels { outcome: "failed" }).inc();
+                    continue;
+                };
                 let (client, target, body, handle) = (client.clone(), target.clone(), body.clone(), handle.clone());
                 let id = incident.id.clone();
-                tokio::spawn(async move { deliver(&client, &target, &body, name, &id, &handle).await });
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    deliver(&client, &target, &body, name, &id, &handle).await;
+                });
             }
         }
     });
-    Ok(())
+    Ok(Some(task))
 }
 
 async fn deliver(client: &reqwest::Client, target: &Target, body: &[u8], event: &str, id: &str, handle: &EngineHandle) {
@@ -118,6 +144,10 @@ async fn deliver(client: &reqwest::Client, target: &Target, body: &[u8], event: 
                 handle.metrics().deliveries.get_or_create(&DeliveryLabels { outcome: "ok" }).inc();
                 return;
             }
+            Ok(resp) if resp.status().is_redirection() => {
+                tracing::warn!(url = %target.hook.url, status = %resp.status(), "webhook returned a redirect (refused)");
+                break;
+            }
             Ok(resp) if resp.status().is_client_error() && resp.status().as_u16() != 429 => {
                 tracing::warn!(url = %target.hook.url, status = %resp.status(), "webhook rejected the delivery");
                 break;
@@ -127,8 +157,10 @@ async fn deliver(client: &reqwest::Client, target: &Target, body: &[u8], event: 
             }
             Err(e) => tracing::debug!(url = %target.hook.url, error = %e, attempt, "webhook delivery failed"),
         }
-        tokio::time::sleep(backoff).await;
-        backoff *= 2;
+        if attempt < ATTEMPTS {
+            tokio::time::sleep(backoff).await;
+            backoff *= 2;
+        }
     }
     handle.metrics().deliveries.get_or_create(&DeliveryLabels { outcome: "failed" }).inc();
 }
