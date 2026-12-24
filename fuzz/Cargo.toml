@@ -19,7 +19,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 bytes = "1"
 postcard = { version = "1.1", features = ["use-std"] }
+serde_json = "1.0"
 etio-core = { path = "../crates/etio-core" }
+etio-analysis = { path = "../crates/etio-analysis" }
 etio-engine = { path = "../crates/etio-engine" }
 etio-otlp = { path = "../crates/etio-otlp" }
 
@@ -50,5 +52,17 @@ doc = false
 [[bin]]
 name = "window_summary"
 path = "fuzz_targets/window_summary.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "snapshot_decode"
+path = "fuzz_targets/snapshot_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rca_input"
+path = "fuzz_targets/rca_input.rs"
 test = false
 doc = false

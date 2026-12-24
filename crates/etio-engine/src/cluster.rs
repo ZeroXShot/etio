@@ -216,6 +216,23 @@ pub struct Collector {
     stats: CollectorStats,
 }
 
+/// Snapshot of one edge's status inside a [`Collector`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeStatus {
+    /// Edge identifier.
+    pub edge_id: String,
+    /// Current incarnation epoch.
+    pub epoch: u64,
+    /// Highest acknowledged sequence number.
+    pub last_seq: u64,
+    /// Highest window reported by this edge.
+    pub high_window: Option<i64>,
+    /// Last wall-clock timestamp (ns) when a message arrived from this edge.
+    pub last_seen: i64,
+    /// Whether the edge is currently within the liveness timeout.
+    pub live: bool,
+}
+
 impl Collector {
     /// Creates a collector (times in ns).
     ///
@@ -260,6 +277,37 @@ impl Collector {
     /// Edges known to the collector.
     pub fn edges(&self) -> impl Iterator<Item = (&str, u64, Option<i64>)> {
         self.edges.iter().map(|(k, v)| (k.as_str(), v.epoch, v.high_window))
+    }
+
+    /// Detailed status of every edge known to the collector at `now` (ns).
+    #[must_use]
+    pub fn edge_statuses(&self, now: i64) -> Vec<EdgeStatus> {
+        let mut out: Vec<EdgeStatus> = self
+            .edges
+            .iter()
+            .map(|(k, v)| EdgeStatus {
+                edge_id: k.clone(),
+                epoch: v.epoch,
+                last_seq: v.last_seq,
+                high_window: v.high_window,
+                last_seen: v.last_seen,
+                live: now.saturating_sub(v.last_seen) <= self.liveness,
+            })
+            .collect();
+        out.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
+        out
+    }
+
+    /// Next window index awaiting release, if any.
+    #[must_use]
+    pub const fn next_window(&self) -> Option<i64> {
+        self.next_window
+    }
+
+    /// Number of windows currently buffered waiting for edges or deadlines.
+    #[must_use]
+    pub fn pending_windows(&self) -> usize {
+        self.pending.len()
     }
 
     /// Starts releasing at window `w` (after a restore, to skip windows the

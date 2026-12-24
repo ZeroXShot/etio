@@ -1,7 +1,9 @@
 import { useMemo } from "preact/hooks";
-import type { Status } from "../api";
+import { api, type Status } from "../api";
+import { Lamp } from "../components/Meter";
 import { Failure, Loading, Panel, Readout } from "../components/Panel";
 import { clock, count, day, formatDuration, rate, zoneLabel } from "../format";
+import { useLoad } from "../hooks";
 import { Pixel } from "../pixel/Pixel";
 import { Canvas } from "../pixel/sprite";
 import { usePrefs } from "../prefs";
@@ -56,6 +58,7 @@ const QUALITY: [string, string, string][] = [
 
 export function Engine({ status, error, history }: { status: Status | null; error: Error | null; history: Sample[] }) {
   const { zone } = usePrefs();
+  const cluster = useLoad(() => api.cluster(), [], 10_000);
   if (error && !status) return <Failure error={error} />;
   if (!status) return <Loading />;
   const now = status.now > 0 ? status.now : null;
@@ -141,6 +144,46 @@ export function Engine({ status, error, history }: { status: Status | null; erro
           </tbody>
         </table>
       </Panel>
+      {status.role === "core" && cluster.data && (
+        <Panel
+          title="Cluster edges"
+          meta={`${cluster.data.edges.length} edge${cluster.data.edges.length === 1 ? "" : "s"} · ${cluster.data.pending_windows} pending windows`}
+          flush
+        >
+          <table class="table engine-table">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Edge</th>
+                <th class="num">Epoch</th>
+                <th class="num">Acked seq</th>
+                <th class="num">High window</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cluster.data.edges.length === 0 ? (
+                <tr>
+                  <td colSpan={5} class="muted">
+                    No edges connected yet.
+                  </td>
+                </tr>
+              ) : (
+                cluster.data.edges.map((e) => (
+                  <tr key={e.edge_id}>
+                    <td>
+                      <Lamp tone={e.live ? "ok" : "off"} /> {e.live ? "Live" : "Stale"}
+                    </td>
+                    <td class="mono">{e.edge_id}</td>
+                    <td class="num mono">{e.epoch}</td>
+                    <td class="num mono">{count(e.last_seq)}</td>
+                    <td class="num mono">{e.high_window ?? "–"}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </Panel>
+      )}
       <Panel title="Endpoints" meta="for probes and scrapers">
         <dl class="endpoints mono">
           <dt>

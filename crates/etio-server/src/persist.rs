@@ -106,6 +106,78 @@ pub fn read_snapshot(path: &Path) -> anyhow::Result<Option<EngineSnapshot>> {
     Ok(Some(postcard::from_bytes(&raw).context("decoding snapshot")?))
 }
 
+/// Metadata returned by [`inspect_snapshot`].
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SnapshotInfo {
+    /// Snapshot container version.
+    pub container_version: u32,
+    /// Snapshot format version.
+    pub snapshot_format: u32,
+    /// File size on disk (bytes).
+    pub compressed_bytes: usize,
+    /// Uncompressed postcard payload size (bytes).
+    pub raw_bytes: usize,
+    /// Window resolution in seconds.
+    pub resolution_s: f64,
+    /// Number of series stored.
+    pub series: usize,
+    /// Latest window index stored, if any.
+    pub last_window: Option<i64>,
+    /// Number of incidents stored in the snapshot.
+    pub incidents: usize,
+    /// Number of dependency edges stored.
+    pub edges: usize,
+    /// Engine clock (ns since epoch).
+    pub now: i64,
+    /// Whether internal store invariants validate cleanly.
+    pub valid: bool,
+}
+
+/// Verifies a snapshot's checksum and returns its metadata without starting an engine.
+///
+/// # Errors
+/// Fails if the file cannot be read, is corrupted, or cannot be decoded.
+pub fn inspect_snapshot(path: &Path) -> anyhow::Result<SnapshotInfo> {
+    let buf = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if buf.len() < 24 || &buf[..8] != MAGIC {
+        bail!("{} is not an Etio snapshot", path.display());
+    }
+    let container_version = u32::from_le_bytes(buf[8..12].try_into()?);
+    if container_version != CONTAINER_VERSION {
+        bail!("unsupported snapshot container version {container_version}");
+    }
+    let len = usize::try_from(u64::from_le_bytes(buf[12..20].try_into()?))?;
+    let crc = u32::from_le_bytes(buf[20..24].try_into()?);
+    let end = 24usize.checked_add(len).context("snapshot length overflows")?;
+    let payload = buf.get(24..end).context("snapshot is truncated")?;
+    if crc32fast::hash(payload) != crc {
+        bail!("snapshot checksum mismatch (corrupted file)");
+    }
+    if payload.len() < 4 {
+        bail!("snapshot payload is truncated");
+    }
+    let uncompressed = u32::from_le_bytes(payload[..4].try_into()?) as usize;
+    if uncompressed > MAX_SNAPSHOT_UNCOMPRESSED_BYTES {
+        bail!("snapshot uncompressed size {uncompressed} exceeds the {MAX_SNAPSHOT_UNCOMPRESSED_BYTES}-byte limit");
+    }
+    let raw = lz4_flex::decompress_size_prepended(payload).context("decompressing snapshot")?;
+    let snap: EngineSnapshot = postcard::from_bytes(&raw).context("decoding snapshot")?;
+    #[allow(clippy::cast_precision_loss)]
+    Ok(SnapshotInfo {
+        container_version,
+        snapshot_format: snap.format,
+        compressed_bytes: buf.len(),
+        raw_bytes: raw.len(),
+        resolution_s: snap.resolution as f64 / 1e9,
+        series: snap.store.len(),
+        last_window: snap.store.last_window(),
+        incidents: snap.incidents.all().count(),
+        edges: snap.edges.len(),
+        now: snap.now,
+        valid: snap.store.validate().is_ok(),
+    })
+}
+
 /// A feedback entry.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct FeedbackRow {
@@ -232,6 +304,70 @@ impl Store {
         Ok(())
     }
 
+    /// Lists persisted incidents, most recent first, with optional filters.
+    ///
+    /// # Errors
+    /// Fails on database or decoding errors.
+    pub fn list_incidents(
+        &self,
+        status: Option<&str>,
+        from_ns: Option<i64>,
+        to_ns: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> anyhow::Result<Vec<Incident>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT body FROM incidents
+             WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR start_ns >= ?2)
+               AND (?3 IS NULL OR start_ns <= ?3)
+             ORDER BY start_ns DESC, id DESC
+             LIMIT ?4 OFFSET ?5",
+        )?;
+        let limit_i = i64::try_from(limit.min(500)).unwrap_or(500);
+        let offset_i = i64::try_from(offset).unwrap_or(0);
+        let rows = stmt.query_map(params![status, from_ns, to_ns, limit_i, offset_i], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let body = row?;
+            out.push(serde_json::from_str(&body).context("decoding stored incident")?);
+        }
+        Ok(out)
+    }
+
+    /// Feedback entries recorded for a specific incident, oldest first.
+    ///
+    /// # Errors
+    /// Fails on database errors.
+    pub fn feedback_for(&self, incident: &str) -> anyhow::Result<Vec<FeedbackRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT incident, root_cause, comment, recorded_at FROM feedback WHERE incident = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([incident], |r| {
+            Ok(FeedbackRow { incident: r.get(0)?, root_cause: r.get(1)?, comment: r.get(2)?, recorded_at: r.get(3)? })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Paginated feedback entries, most recent first.
+    ///
+    /// # Errors
+    /// Fails on database errors.
+    pub fn feedback_page(&self, limit: usize, offset: usize) -> anyhow::Result<Vec<FeedbackRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT incident, root_cause, comment, recorded_at FROM feedback ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let limit_i = i64::try_from(limit.min(1000)).unwrap_or(1000);
+        let offset_i = i64::try_from(offset).unwrap_or(0);
+        let rows = stmt.query_map(params![limit_i, offset_i], |r| {
+            Ok(FeedbackRow { incident: r.get(0)?, root_cause: r.get(1)?, comment: r.get(2)?, recorded_at: r.get(3)? })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// All feedback, oldest first.
     ///
     /// # Errors
@@ -316,6 +452,10 @@ mod tests {
         let engine = Engine::new(EngineConfig::default()).unwrap();
         let bytes = write_snapshot(&path, &engine.snapshot()).unwrap();
         assert!(bytes > 24);
+        let info = inspect_snapshot(&path).unwrap();
+        assert_eq!(info.snapshot_format, etio_engine::SNAPSHOT_FORMAT);
+        assert!(info.valid);
+        assert_eq!(info.compressed_bytes, bytes);
         let back = read_snapshot(&path).unwrap().unwrap();
         assert_eq!(back.format, etio_engine::SNAPSHOT_FORMAT);
 

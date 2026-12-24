@@ -102,6 +102,10 @@ async fn two_edges_and_a_core_find_the_incident() {
     assert_eq!(list.len(), 1, "{incidents}");
     assert_eq!(list[0]["top"][0], "cart");
 
+    let cluster = get_json(&http, format!("{api}/api/v1/cluster")).await;
+    assert_eq!(cluster["role"], "core");
+    assert_eq!(cluster["edges"].as_array().unwrap().len(), 2);
+
     let metrics = http.get(format!("{api}/metrics")).send().await.unwrap().text().await.unwrap();
     let accepted = metrics
         .lines()
@@ -162,6 +166,10 @@ async fn an_edge_survives_a_core_restart() {
         status["stats"]["windows"].as_u64().unwrap() >= 120
     })
     .await;
+    let cluster = get_json(&http, format!("{api}/api/v1/cluster")).await;
+    assert_eq!(cluster["role"], "core");
+    assert_eq!(cluster["edges"].as_array().unwrap().len(), 1);
+
     let metrics = http.get(format!("{api}/metrics")).send().await.unwrap().text().await.unwrap();
     assert!(metrics.contains("etio_cluster_summaries{event=\"lost\"} 0"), "{metrics}");
     edge.stop().await.unwrap();

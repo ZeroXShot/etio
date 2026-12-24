@@ -108,6 +108,7 @@ impl Running {
         };
         let (handle, engine_thread) =
             EngineHandle::spawn_with_mode(engine, cfg.limits.queue_batches, cfg.limits.tick, clock, metrics, mode);
+        let mut core_collector: Option<Arc<Mutex<etio_engine::cluster::Collector>>> = None;
         if role == Role::Core {
             let res = duration_ns(cfg.engine.resolution);
             let mut collector = etio_engine::cluster::Collector::new(
@@ -120,6 +121,7 @@ impl Running {
                 collector.start_at(w);
             }
             let collector = Arc::new(Mutex::new(collector));
+            core_collector = Some(collector.clone());
             let addr = cfg.cluster.listen;
             let listener =
                 TcpListener::bind(addr).await.with_context(|| format!("binding the summary receiver on {addr}"))?;
@@ -196,7 +198,13 @@ impl Running {
         if let Some(addr) = cfg.listen.api {
             let listener = TcpListener::bind(addr).await.with_context(|| format!("binding the API on {addr}"))?;
             bound.api = Some(listener.local_addr()?);
-            let state = ApiState { engine: handle.clone(), store: store.clone(), auth: auth.clone(), role };
+            let state = ApiState {
+                engine: handle.clone(),
+                store: store.clone(),
+                auth: auth.clone(),
+                role,
+                collector: core_collector,
+            };
             let router = api::router(state, cfg.ui.dir.clone());
             tasks.push(spawn_http(listener, router, tls_cfg.clone(), shutdown_rx.clone()));
             tracing::info!(addr = %bound.api.unwrap_or(addr), "API listening");

@@ -34,9 +34,19 @@ export function Incidents({
 }) {
   const { zone } = usePrefs();
   const [filter, setFilter] = useState<Filter>("all");
+  const [query, setQuery] = useState("");
   const [hovered, setHovered] = useState<string | null>(null);
   const [cursor, setCursor] = useState(-1);
-  const rows = useMemo(() => incidents.filter((i) => filter === "all" || i.status === filter), [incidents, filter]);
+  const needle = query.trim().toLowerCase();
+  const rows = useMemo(
+    () =>
+      incidents.filter(
+        (i) =>
+          (filter === "all" || i.status === filter) &&
+          (!needle || i.id.toLowerCase().includes(needle) || (i.top?.[0].toLowerCase().includes(needle) ?? false)),
+      ),
+    [incidents, filter, needle],
+  );
   useKeys(
     {
       j: () => setCursor((c) => Math.min(rows.length - 1, c + 1)),
@@ -100,15 +110,26 @@ export function Incidents({
           <Panel
             title="Log"
             meta={
-              <span class="toggle" role="group" aria-label="Filter by status">
-                {(["all", "open", "resolved"] as const).map((f) => (
-                  <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>
-                    {f === "all" ? "All" : f === "open" ? "Open" : "Resolved"}{" "}
-                    <span class="muted">
-                      {f === "all" ? incidents.length : incidents.filter((i) => i.status === f).length}
-                    </span>
-                  </button>
-                ))}
+              <span style="display:inline-flex;gap:8px;align-items:center">
+                <input
+                  type="search"
+                  class="input mono"
+                  placeholder="Filter service or id"
+                  aria-label="Filter incidents by service or id"
+                  value={query}
+                  onInput={(e) => setQuery((e.currentTarget as HTMLInputElement).value)}
+                  style="height:26px;font-size:12px;width:180px"
+                />
+                <span class="toggle" role="group" aria-label="Filter by status">
+                  {(["all", "open", "resolved"] as const).map((f) => (
+                    <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>
+                      {f === "all" ? "All" : f === "open" ? "Open" : "Resolved"}{" "}
+                      <span class="muted">
+                        {f === "all" ? incidents.length : incidents.filter((i) => i.status === f).length}
+                      </span>
+                    </button>
+                  ))}
+                </span>
               </span>
             }
             flush

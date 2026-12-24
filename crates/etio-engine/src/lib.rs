@@ -20,7 +20,7 @@ pub mod store;
 pub mod window;
 
 pub use config::{EngineConfig, IncidentConfig, Limits};
-pub use engine::{Engine, EngineSnapshot, EngineStats, Event, RestoreError, SNAPSHOT_FORMAT};
+pub use engine::{Engine, EngineSnapshot, EngineStats, Event, RestoreError, SNAPSHOT_FORMAT, Silence};
 pub use incident::{Incident, IncidentStatus};
 pub use records::{LogEntry, MetricKind, MetricPoint};
 pub use window::WindowSummary;

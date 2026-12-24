@@ -63,6 +63,41 @@ enum Command {
         /// Ranking model JSON.
         #[arg(long)]
         model: Option<PathBuf>,
+        /// Output format: `json` or `markdown`.
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    /// Inspect persisted state snapshots.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
+    /// Export operator feedback recorded in the SQLite store.
+    Feedback {
+        #[command(subcommand)]
+        action: FeedbackAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SnapshotAction {
+    /// Verify checksum and print snapshot metadata as JSON.
+    Inspect {
+        /// Path to `engine.snapshot`.
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeedbackAction {
+    /// Export confirmed root causes enriched with incident predictions.
+    Export {
+        /// Server state directory containing `etio.sqlite`.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Output format: `json` or `jsonl`.
+        #[arg(long, default_value = "json")]
+        format: String,
     },
 }
 
@@ -176,7 +211,53 @@ async fn serve(config: Option<PathBuf>, data_dir: Option<PathBuf>, model: Option
     running.stop().await
 }
 
-fn analyze(input: &std::path::Path, method: &str, model: Option<PathBuf>) -> anyhow::Result<()> {
+fn format_rca_markdown(r: &rca::RcaResult) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "# Etio Root-Cause Analysis Report\n");
+    let _ = writeln!(
+        out,
+        "- **Method**: `{}`{}\n- **Anomaly time**: `{:.3}`\n- **Reference**: `{:.3} .. {:.3}`\n- **Abnormal**: `{:.3} .. {:.3}`",
+        r.method.as_str(),
+        r.model.as_deref().map_or(String::new(), |m| format!(" (`{m}`)")),
+        r.anomaly_time,
+        r.reference.0,
+        r.reference.1,
+        r.abnormal.0,
+        r.abnormal.1
+    );
+    if r.skipped_series > 0 {
+        let _ = writeln!(out, "- **Skipped series**: {}", r.skipped_series);
+    }
+    for w in &r.warnings {
+        let _ = writeln!(out, "- **Warning**: {w}");
+    }
+    let _ = writeln!(out, "\n## Ranked Candidates\n\n| Rank | Service | Probability | Score | Top Signal |");
+    let _ = writeln!(out, "|---:|---|---:|---:|---|");
+    for c in &r.ranking {
+        let top_sig = c.signals.first().map_or("-".to_owned(), |s| format!("`{}` ({:.1}σ)", s.name, s.score.max));
+        let _ = writeln!(
+            out,
+            "| {} | `{}` | {:.1}% | {:.3} | {} |",
+            c.rank,
+            c.service,
+            c.probability * 100.0,
+            c.score,
+            top_sig
+        );
+    }
+    if let Some(top) = r.ranking.first()
+        && !top.reasons.is_empty()
+    {
+        let _ = writeln!(out, "\n## Why `{}`\n", top.service);
+        for reason in &top.reasons {
+            let _ = writeln!(out, "- {reason}");
+        }
+    }
+    out
+}
+
+fn analyze(input: &std::path::Path, method: &str, model: Option<PathBuf>, format: &str) -> anyhow::Result<()> {
     let text = if input.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin())?
     } else {
@@ -188,8 +269,57 @@ fn analyze(input: &std::path::Path, method: &str, model: Option<PathBuf>) -> any
         cfg.model = load_model(&m)?;
     }
     let result = rca::analyze(&input, &cfg)?;
-    let out = serde_json::to_string_pretty(&result)?;
+    let out = match format {
+        "json" => serde_json::to_string_pretty(&result)?,
+        "markdown" | "md" => format_rca_markdown(&result),
+        other => anyhow::bail!("unknown format `{other}` (expected `json` or `markdown`)"),
+    };
     std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes())?;
+    Ok(())
+}
+
+fn snapshot_inspect(file: &std::path::Path) -> anyhow::Result<()> {
+    let info = etio_server::persist::inspect_snapshot(file)?;
+    let out = serde_json::to_string_pretty(&info)?;
+    std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes())?;
+    std::io::Write::write_all(&mut std::io::stdout(), b"\n")?;
+    Ok(())
+}
+
+fn feedback_export(data_dir: &std::path::Path, format: &str) -> anyhow::Result<()> {
+    let store = etio_server::persist::Store::open(data_dir)?;
+    let rows = store.feedback()?;
+    let mut enriched = Vec::with_capacity(rows.len());
+    for row in rows {
+        let inc = store.incident(&row.incident)?;
+        let predicted = inc.as_ref().and_then(|i| i.top_candidate()).map(|(s, p)| (s.to_owned(), p));
+        let predicted_rank = inc.as_ref().and_then(|i| i.rca.as_ref()).and_then(|r| r.rank_of(&row.root_cause));
+        enriched.push(serde_json::json!({
+            "incident": row.incident,
+            "root_cause": row.root_cause,
+            "comment": row.comment,
+            "recorded_at": row.recorded_at,
+            "predicted_top": predicted.as_ref().map(|(s, _)| s.as_str()),
+            "predicted_probability": predicted.map(|(_, p)| p),
+            "confirmed_rank": predicted_rank,
+        }));
+    }
+    let mut stdout = std::io::stdout();
+    match format {
+        "json" => {
+            let out = serde_json::to_string_pretty(&enriched)?;
+            std::io::Write::write_all(&mut stdout, out.as_bytes())?;
+            std::io::Write::write_all(&mut stdout, b"\n")?;
+        }
+        "jsonl" => {
+            for item in &enriched {
+                let line = serde_json::to_string(item)?;
+                std::io::Write::write_all(&mut stdout, line.as_bytes())?;
+                std::io::Write::write_all(&mut stdout, b"\n")?;
+            }
+        }
+        other => anyhow::bail!("unknown format `{other}` (expected `json` or `jsonl`)"),
+    }
     Ok(())
 }
 
@@ -283,7 +413,11 @@ fn main() -> ExitCode {
                 })
                 .map_err(Into::into)
         }
-        Command::Analyze { input, method, model } => analyze(&input, &method, model),
+        Command::Analyze { input, method, model, format } => analyze(&input, &method, model, &format),
+        Command::Snapshot { action: SnapshotAction::Inspect { file } } => snapshot_inspect(&file),
+        Command::Feedback { action: FeedbackAction::Export { data_dir, format } } => {
+            feedback_export(&data_dir, &format)
+        }
         Command::Health { url, insecure } => health(&url, insecure),
         Command::Sim { action } => sim(action),
     };

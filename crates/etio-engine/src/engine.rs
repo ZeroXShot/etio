@@ -92,6 +92,22 @@ struct CounterState {
     ts: i64,
 }
 
+/// A temporary maintenance silence excluding a service from incident
+/// triggering and root-cause blame until `until` (ns since the epoch).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Silence {
+    /// Deterministic silence identifier.
+    pub id: String,
+    /// Silenced service name.
+    pub service: String,
+    /// Creation timestamp (ns since the epoch).
+    pub created_at: i64,
+    /// Expiry timestamp (ns since the epoch).
+    pub until: i64,
+    /// Operator-provided reason.
+    pub reason: String,
+}
+
 /// The engine.
 pub struct Engine {
     cfg: EngineConfig,
@@ -105,6 +121,7 @@ pub struct Engine {
     incidents: IncidentManager,
     edges: HashMap<(String, String), EdgeInfo>,
     entry_seen: HashMap<String, i64>,
+    silences: Vec<Silence>,
     now: i64,
     started: Option<i64>,
     /// Newest telemetry timestamp seen (not persisted).
@@ -131,6 +148,8 @@ const MAX_DRAIN_SERVICES: usize = 4_096;
 const MAX_GRAPH_EDGES: usize = 50_000;
 /// Hard cap on tracked entry points.
 const MAX_ENTRY_POINTS: usize = 4_096;
+/// Hard cap on active maintenance silences.
+const MAX_SILENCES: usize = 256;
 
 /// Version of the snapshot format.
 pub const SNAPSHOT_FORMAT: u32 = 2;
@@ -211,6 +230,7 @@ impl Engine {
             interner: Arc::new(Interner::with_capacity(cfg.limits.max_symbols)),
             edges: HashMap::new(),
             entry_seen: HashMap::new(),
+            silences: Vec::new(),
             now: i64::MIN,
             started: None,
             latest: i64::MIN,
@@ -327,6 +347,49 @@ impl Engine {
     #[must_use]
     pub fn incident(&self, id: &str) -> Option<&Incident> {
         self.incidents.get(id)
+    }
+
+    /// Adds a temporary maintenance silence for `service` starting at `at_ns`
+    /// and lasting `duration_ns`. Expired silences are pruned first.
+    ///
+    /// Returns `None` if `MAX_SILENCES` active silences are already present.
+    pub fn add_silence(&mut self, service: String, at_ns: i64, duration_ns: i64, reason: String) -> Option<Silence> {
+        self.prune_silences(at_ns);
+        if self.silences.len() >= MAX_SILENCES {
+            return None;
+        }
+        let until = at_ns.saturating_add(duration_ns.max(1));
+        let h = std::hash::BuildHasher::hash_one(
+            &foldhash::fast::FixedState::with_seed(0x7369_6c65_6e63_6521),
+            (&service, at_ns, until, self.silences.len()),
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let id = format!("sil-{}-{:08x}", at_ns.div_euclid(1_000_000_000), h as u32);
+        let silence = Silence { id, service, created_at: at_ns, until, reason };
+        self.silences.push(silence.clone());
+        Some(silence)
+    }
+
+    /// Removes a silence by identifier. Returns `true` if one was removed.
+    pub fn remove_silence(&mut self, id: &str) -> bool {
+        let before = self.silences.len();
+        self.silences.retain(|s| s.id != id);
+        self.silences.len() != before
+    }
+
+    /// Active maintenance silences at `at_ns` (ns since the epoch).
+    #[must_use]
+    pub fn active_silences(&self, at_ns: i64) -> Vec<Silence> {
+        self.silences.iter().filter(|s| s.until > at_ns).cloned().collect()
+    }
+
+    fn prune_silences(&mut self, at_ns: i64) {
+        self.silences.retain(|s| s.until > at_ns);
+    }
+
+    fn is_excluded(&self, service: &str, at_ns: i64) -> bool {
+        self.cfg.incident.exclude.iter().any(|e| e == service)
+            || self.silences.iter().any(|s| s.service == service && s.until > at_ns)
     }
 
     /// The newest telemetry timestamp seen, for clocks driven by event time
@@ -688,6 +751,7 @@ impl Engine {
         let mut user_facing: BTreeSet<String> = BTreeSet::new();
         let min_surprise = self.cfg.incident.min_surprise;
         let confirm = self.cfg.incident.confirm_windows.max(1);
+        let win_end = self.res.end_of(etio_core::time::WindowIdx(w)).as_nanos();
         for (i, o) in observations.iter().enumerate() {
             // `episode_age` counts the windows since the anomaly began,
             // including the lead a CUSUM detection attributes to the shift.
@@ -696,7 +760,7 @@ impl Engine {
             }
             #[allow(clippy::cast_possible_truncation)]
             let meta = self.store.meta(i as SeriesId);
-            if self.cfg.incident.exclude.contains(&meta.service) || etio_core::signal::is_host_scoped(&meta.name) {
+            if self.is_excluded(&meta.service, win_end) || etio_core::signal::is_host_scoped(&meta.name) {
                 continue;
             }
             // Traffic changes are symptoms, except at the entry points where
@@ -833,12 +897,19 @@ impl Engine {
             })
             .collect();
         let graph = self.graph();
+        let ref_ns = end.unwrap_or(self.now);
+        let mut exclude = self.cfg.incident.exclude.clone();
+        for s in &self.silences {
+            if s.until > ref_ns && !exclude.contains(&s.service) {
+                exclude.push(s.service.clone());
+            }
+        }
         Ok(RcaInput {
             times,
             anomaly_time: self.res.start_of(etio_core::time::WindowIdx(start_w)).as_secs_f64(),
             series,
             graph: (!graph.is_empty()).then_some(graph),
-            exclude: self.cfg.incident.exclude.clone(),
+            exclude,
         })
     }
 

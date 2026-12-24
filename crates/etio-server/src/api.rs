@@ -27,18 +27,19 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use etio_analysis::rca::{Method, RcaConfig};
 use etio_core::{Resolution, Timestamp};
-use etio_engine::{Engine, Event, Incident, IncidentStatus};
+use etio_engine::cluster::{Collector, CollectorStats, EdgeStatus};
+use etio_engine::{Engine, Event, Incident, IncidentStatus, Silence};
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::actor::EngineHandle;
+use crate::actor::{EngineHandle, wall_now};
 use crate::auth::Auth;
-use crate::persist::Store;
+use crate::persist::{FeedbackRow, Store};
 
 /// Shared API state.
 #[derive(Clone)]
@@ -51,6 +52,8 @@ pub struct ApiState {
     pub auth: Arc<Auth>,
     /// Role in a distributed deployment.
     pub role: crate::config::Role,
+    /// Cluster collector (present when `role == Role::Core`).
+    pub collector: Option<Arc<std::sync::Mutex<Collector>>>,
 }
 
 /// An API error rendered as `{"error": "..."}`.
@@ -249,17 +252,70 @@ impl From<&Incident> for IncidentSummary {
 }
 
 #[derive(Deserialize)]
-struct Limit {
+struct IncidentsQuery {
     limit: Option<usize>,
+    offset: Option<usize>,
+    status: Option<String>,
+    service: Option<String>,
+    from: Option<f64>,
+    to: Option<f64>,
 }
 
-async fn incidents(State(st): State<ApiState>, Query(q): Query<Limit>) -> ApiResult<Vec<IncidentSummary>> {
+async fn incidents(
+    State(st): State<ApiState>,
+    Query(q): Query<IncidentsQuery>,
+) -> Result<Json<Vec<IncidentSummary>>, ApiError> {
+    if q.from.is_some_and(|v| !v.is_finite()) || q.to.is_some_and(|v| !v.is_finite()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "from and to must be finite numbers".into()));
+    }
+    if let Some(ref s) = q.status
+        && !matches!(s.as_str(), "open" | "resolved")
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "status must be `open` or `resolved`".into()));
+    }
     let limit = q.limit.unwrap_or(50).min(500);
-    st.engine
-        .with_engine(move |e: &mut Engine| e.incidents().take(limit).map(IncidentSummary::from).collect())
-        .await
-        .map(Json)
-        .map_err(unavailable)
+    let offset = q.offset.unwrap_or(0);
+    let from_ns = q.from.map(|f| Timestamp::from_secs_f64(f).as_nanos());
+    let to_ns = q.to.map(|t| Timestamp::from_secs_f64(t).as_nanos());
+    let in_mem: Vec<Incident> =
+        st.engine.with_engine(|e: &mut Engine| e.incidents().cloned().collect()).await.map_err(unavailable)?;
+
+    let mut by_id: std::collections::BTreeMap<String, Incident> =
+        in_mem.into_iter().map(|i| (i.id.clone(), i)).collect();
+
+    if let Some(store) = st.store.clone() {
+        let status_filter = q.status.clone();
+        // Pull persisted history (up to 500 matching rows) so incidents evicted
+        // from the in-memory ring remain queryable as documented.
+        let persisted =
+            tokio::task::spawn_blocking(move || store.list_incidents(status_filter.as_deref(), from_ns, to_ns, 500, 0))
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        for inc in persisted {
+            by_id.entry(inc.id.clone()).or_insert(inc);
+        }
+    }
+
+    let status_want =
+        q.status.as_deref().map(|s| if s == "open" { IncidentStatus::Open } else { IncidentStatus::Resolved });
+    let service_want = q.service.as_deref().filter(|s| !s.is_empty());
+    let mut all: Vec<Incident> = by_id
+        .into_values()
+        .filter(|i| status_want.is_none_or(|st| i.status == st))
+        .filter(|i| from_ns.is_none_or(|f| i.start >= f))
+        .filter(|i| to_ns.is_none_or(|t| i.start <= t))
+        .filter(|i| {
+            service_want.is_none_or(|svc| {
+                i.services.contains_key(svc)
+                    || i.trigger.iter().any(|t| t == svc)
+                    || i.top_candidate().is_some_and(|(top, _)| top == svc)
+            })
+        })
+        .collect();
+    all.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| b.id.cmp(&a.id)));
+    let page = all.iter().skip(offset).take(limit).map(IncidentSummary::from).collect();
+    Ok(Json(page))
 }
 
 async fn incident(State(st): State<ApiState>, Path(id): Path<String>) -> Result<Json<Incident>, ApiError> {
@@ -326,6 +382,178 @@ async fn feedback(
         return Err(ApiError(StatusCode::NOT_FOUND, "no such incident".into()));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReanalyzeRequest {
+    /// Ranking method to compare (default: the configured one).
+    #[serde(default)]
+    method: Option<Method>,
+}
+
+async fn reanalyze_incident(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReanalyzeRequest>,
+) -> Result<Json<etio_analysis::RcaResult>, ApiError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid incident id".into()));
+    }
+    let lookup = id.clone();
+    let found = st.engine.with_engine(move |e: &mut Engine| e.incident(&lookup).cloned()).await.map_err(unavailable)?;
+    let inc = match found {
+        Some(i) => i,
+        None => {
+            let Some(store) = st.store.clone() else {
+                return Err(ApiError(StatusCode::NOT_FOUND, "no such incident".into()));
+            };
+            tokio::task::spawn_blocking(move || store.incident(&id))
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such incident".into()))?
+        }
+    };
+    let result = st
+        .engine
+        .with_engine(move |e: &mut Engine| {
+            let end =
+                inc.resolved_at.map(|_| inc.last_anomaly_at.saturating_add(2 * e.config().resolution().as_nanos()));
+            let input = e.rca_input_between(inc.start, end)?;
+            let cfg = RcaConfig { method: req.method.unwrap_or(e.config().rca.method), ..e.config().rca.clone() };
+            etio_analysis::rca::analyze(&input, &cfg)
+        })
+        .await
+        .map_err(unavailable)?;
+    result.map(Json).map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
+}
+
+async fn incident_feedback(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<FeedbackRow>>, ApiError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid incident id".into()));
+    }
+    let Some(store) = st.store.clone() else {
+        return Ok(Json(Vec::new()));
+    };
+    let rows = tokio::task::spawn_blocking(move || store.feedback_for(&id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct FeedbackPageQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_feedback(
+    State(st): State<ApiState>,
+    Query(q): Query<FeedbackPageQuery>,
+) -> Result<Json<Vec<FeedbackRow>>, ApiError> {
+    let Some(store) = st.store.clone() else {
+        return Ok(Json(Vec::new()));
+    };
+    let limit = q.limit.unwrap_or(100).min(1000);
+    let offset = q.offset.unwrap_or(0);
+    let rows = tokio::task::spawn_blocking(move || store.feedback_page(limit, offset))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct CreateSilence {
+    service: String,
+    /// Duration of the maintenance silence in seconds (1..=604800).
+    duration_s: f64,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn list_silences(State(st): State<ApiState>) -> ApiResult<Vec<Silence>> {
+    let now = wall_now();
+    st.engine
+        .with_engine(move |e: &mut Engine| {
+            let at = if e.now() > 0 { e.now() } else { now };
+            e.active_silences(at)
+        })
+        .await
+        .map(Json)
+        .map_err(unavailable)
+}
+
+async fn create_silence(
+    State(st): State<ApiState>,
+    Json(req): Json<CreateSilence>,
+) -> Result<(StatusCode, Json<Silence>), ApiError> {
+    let svc = req.service.trim().to_owned();
+    if svc.is_empty() || svc.len() > 256 || req.reason.len() > 1024 {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "service must be 1-256 characters, reason at most 1024".into(),
+        ));
+    }
+    if !(req.duration_s.is_finite() && (1.0..=604_800.0).contains(&req.duration_s)) {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "duration_s must be between 1 and 604800 seconds".into(),
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let dur_ns = (req.duration_s * 1e9).round() as i64;
+    let now = wall_now();
+    let reason = req.reason;
+    let created = st
+        .engine
+        .with_engine(move |e: &mut Engine| {
+            let at = if e.now() > 0 { e.now() } else { now };
+            e.add_silence(svc, at, dur_ns, reason)
+        })
+        .await
+        .map_err(unavailable)?;
+    created
+        .map(|s| (StatusCode::CREATED, Json(s)))
+        .ok_or_else(|| ApiError(StatusCode::TOO_MANY_REQUESTS, "maximum number of active silences reached".into()))
+}
+
+async fn delete_silence(State(st): State<ApiState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid silence id".into()));
+    }
+    let removed = st.engine.with_engine(move |e: &mut Engine| e.remove_silence(&id)).await.map_err(unavailable)?;
+    if removed { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError(StatusCode::NOT_FOUND, "no such silence".into())) }
+}
+
+#[derive(Serialize)]
+struct ClusterView {
+    role: crate::config::Role,
+    next_window: Option<i64>,
+    pending_windows: usize,
+    stats: Option<CollectorStats>,
+    edges: Vec<EdgeStatus>,
+}
+
+async fn cluster_status(State(st): State<ApiState>) -> ApiResult<ClusterView> {
+    let view = match &st.collector {
+        Some(collector) => {
+            let c = collector.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            ClusterView {
+                role: st.role,
+                next_window: c.next_window(),
+                pending_windows: c.pending_windows(),
+                stats: Some(c.stats()),
+                edges: c.edge_statuses(wall_now()),
+            }
+        }
+        None => ClusterView { role: st.role, next_window: None, pending_windows: 0, stats: None, edges: Vec::new() },
+    };
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -518,13 +746,18 @@ async fn security_headers(req: Request, next: Next) -> Response {
 pub fn router(state: ApiState, ui_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/cluster", get(cluster_status))
         .route("/services", get(services))
         .route("/graph", get(graph))
         .route("/series", get(series))
         .route("/series/values", get(values))
         .route("/incidents", get(incidents))
         .route("/incidents/{id}", get(incident))
-        .route("/incidents/{id}/feedback", post(feedback))
+        .route("/incidents/{id}/feedback", get(incident_feedback).post(feedback))
+        .route("/incidents/{id}/reanalyze", post(reanalyze_incident))
+        .route("/feedback", get(list_feedback))
+        .route("/silences", get(list_silences).post(create_silence))
+        .route("/silences/{id}", delete(delete_silence))
         .route("/analyze", post(analyze))
         .route("/alerts/alertmanager", post(alertmanager))
         .route("/events", get(events))

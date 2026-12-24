@@ -1,5 +1,5 @@
 import { useMemo, useState } from "preact/hooks";
-import { api, type Graph, type Incident, type RankedService, type RcaResult, type Signal } from "../api";
+import { api, type FeedbackRow, type Graph, type Incident, type RankedService, type RcaResult, type Signal } from "../api";
 import { type Band, Chart } from "../components/Chart";
 import { ditherFill } from "../components/Dither";
 import { Meter, StatusMark } from "../components/Meter";
@@ -35,12 +35,70 @@ export function IncidentDetail({ id, now, version }: { id: string; now: number; 
   return <Report incident={data} graph={graph.data} now={now} />;
 }
 
+const METHODS: [string, string][] = [
+  ["etio", "Etio"],
+  ["max_score", "Max score"],
+  ["baro", "BARO"],
+  ["nsigma", "N-Sigma"],
+  ["random_walk", "Random walk"],
+];
+
+function downloadReport(incident: Incident, rca: RcaResult | null) {
+  const lines = [
+    `# Incident ${incident.id}`,
+    "",
+    `- Status: ${incident.status}`,
+    `- Trigger: ${incident.trigger.join(", ") || "none"}`,
+    `- Analyses: ${incident.analyses}`,
+  ];
+  if (rca && rca.ranking.length > 0) {
+    lines.push(`- Method: ${rca.method}${rca.model ? ` (${rca.model})` : ""}`, "", "## Ranking", "");
+    lines.push("| # | Service | Probability | Score |", "|---:|---|---:|---:|");
+    for (const r of rca.ranking) {
+      lines.push(`| ${r.rank} | ${r.service} | ${(r.probability * 100).toFixed(1)}% | ${r.score.toFixed(3)} |`);
+    }
+    const top = rca.ranking[0];
+    if (top && top.reasons.length > 0) {
+      lines.push("", `## Why ${top.service}`, "");
+      for (const reason of top.reasons) lines.push(`- ${reason}`);
+    }
+  }
+  const blob = new Blob([lines.join("\n") + "\n"], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${incident.id}.md`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 function Report({ incident, graph, now }: { incident: Incident; graph: Graph | null; now: number }) {
   const { zone } = usePrefs();
-  const rca = incident.rca;
+  const [altRca, setAltRca] = useState<RcaResult | null>(null);
+  const [methodBusy, setMethodBusy] = useState<string | null>(null);
+  const [methodErr, setMethodErr] = useState<string | null>(null);
+  const rca = altRca ?? incident.rca;
+  const activeMethod = rca?.method ?? "etio";
   const ranking = rca?.ranking ?? [];
   const [selected, setSelected] = useState<string | null>(null);
   const current = ranking.find((r) => r.service === selected) ?? ranking[0];
+  const switchMethod = async (m: string) => {
+    if (m === incident.rca?.method) {
+      setAltRca(null);
+      setMethodErr(null);
+      return;
+    }
+    setMethodBusy(m);
+    setMethodErr(null);
+    try {
+      const res = await api.reanalyze(incident.id, m);
+      setAltRca(res);
+    } catch (err) {
+      setMethodErr((err as Error).message);
+    } finally {
+      setMethodBusy(null);
+    }
+  };
   const move = (d: number) => {
     if (!current) return;
     const i = ranking.indexOf(current) + d;
@@ -60,6 +118,14 @@ function Report({ incident, graph, now }: { incident: Incident; graph: Graph | n
         <a href="#/">Incidents</a>
         <span aria-hidden="true">/</span>
         <span class="mono">{incident.id}</span>
+        <button
+          type="button"
+          class="text-button"
+          style="margin-left:auto"
+          onClick={() => downloadReport(incident, rca)}
+        >
+          Export Markdown
+        </button>
       </nav>
 
       <header class="title-block">
@@ -144,7 +210,30 @@ function Report({ incident, graph, now }: { incident: Incident; graph: Graph | n
         <div class="report-grid">
           <div class="report-side">
             <Verdict ranking={ranking} />
-            <Panel title="Candidates" meta={`${ranking.length} ranked · select to inspect`} flush>
+            <Panel
+              title="Candidates"
+              meta={
+                <span class="toggle" role="group" aria-label="Compare ranking method">
+                  {METHODS.map(([m, label]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      aria-pressed={activeMethod === m}
+                      disabled={methodBusy !== null}
+                      onClick={() => void switchMethod(m)}
+                    >
+                      {methodBusy === m ? "…" : label}
+                    </button>
+                  ))}
+                </span>
+              }
+              flush
+            >
+              {methodErr && (
+                <p class="form-error" role="alert" style="padding:8px 12px;margin:0">
+                  {methodErr}
+                </p>
+              )}
               <Ranking ranking={ranking} current={current} onSelect={setSelected} />
             </Panel>
           </div>
@@ -430,6 +519,8 @@ function Evidence({ rca, signal }: { rca: RcaResult; signal: Signal }) {
 
 function FeedbackForm({ incident, ranking }: { incident: Incident; ranking: RankedService[] }) {
   const [state, setState] = useState<"idle" | "sending" | "sent" | { error: string }>("idle");
+  const [rev, setRev] = useState(0);
+  const existing = useLoad<FeedbackRow[]>(() => api.incidentFeedback(incident.id), [incident.id, rev]);
   const submit = async (e: Event) => {
     e.preventDefault();
     const data = new FormData(e.currentTarget as HTMLFormElement);
@@ -437,12 +528,26 @@ function FeedbackForm({ incident, ranking }: { incident: Incident; ranking: Rank
     try {
       await api.feedback(incident.id, String(data.get("root_cause") ?? ""), String(data.get("comment") ?? ""));
       setState("sent");
+      setRev((r) => r + 1);
     } catch (err) {
       setState({ error: (err as Error).message });
     }
   };
   return (
     <Panel title="Confirm the root cause" meta="stored for evaluation and retraining">
+      {existing.data && existing.data.length > 0 && (
+        <ul class="findings" style="margin-bottom:12px">
+          {existing.data.map((row, idx) => (
+            <li key={`${row.recorded_at}-${idx}`}>
+              <span class="finding-n mono">{String(idx + 1).padStart(2, "0")}</span>
+              <p>
+                Confirmed <strong class="mono">{row.root_cause}</strong>
+                {row.comment ? ` — ${row.comment}` : ""}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
       {state === "sent" ? (
         <p>
           Recorded for <span class="mono">{incident.id}</span> in the <span class="mono">feedback</span> table of the

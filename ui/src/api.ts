@@ -126,6 +126,46 @@ export interface Values {
   values: (number | null)[];
 }
 
+export interface FeedbackRow {
+  incident: string;
+  root_cause: string;
+  comment: string;
+  recorded_at: number;
+}
+
+export interface Silence {
+  id: string;
+  service: string;
+  created_at: number;
+  until: number;
+  reason: string;
+}
+
+export interface EdgeStatus {
+  edge_id: string;
+  epoch: number;
+  last_seq: number;
+  high_window: number | null;
+  last_seen: number;
+  live: boolean;
+}
+
+export interface ClusterView {
+  role: Role;
+  next_window: number | null;
+  pending_windows: number;
+  stats: {
+    accepted: number;
+    duplicates: number;
+    gaps: number;
+    stale_epoch: number;
+    late: number;
+    deadline_releases: number;
+    lost: number;
+  } | null;
+  edges: EdgeStatus[];
+}
+
 export type EngineEvent =
   | { type: "incident_opened"; incident: Incident }
   | { type: "incident_analyzed"; incident: Incident }
@@ -189,14 +229,30 @@ const q = encodeURIComponent;
 
 export const api = {
   status: () => request<Status>("/status"),
+  cluster: () => request<ClusterView>("/cluster"),
   incidents: (limit = 100) => request<IncidentSummary[]>(`/incidents?limit=${limit}`),
   incident: (id: string) => request<Incident>(`/incidents/${q(id)}`),
+  incidentFeedback: (id: string) => request<FeedbackRow[]>(`/incidents/${q(id)}/feedback`),
+  reanalyze: (id: string, method: string) =>
+    request<RcaResult>(`/incidents/${q(id)}/reanalyze`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method }),
+    }),
   feedback: (id: string, rootCause: string, comment: string) =>
     request<void>(`/incidents/${q(id)}/feedback`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ root_cause: rootCause, comment }),
     }),
+  silences: () => request<Silence[]>("/silences"),
+  createSilence: (service: string, durationS: number, reason: string) =>
+    request<Silence>("/silences", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ service, duration_s: durationS, reason }),
+    }),
+  deleteSilence: (id: string) => request<void>(`/silences/${q(id)}`, { method: "DELETE" }),
   services: () => request<ServiceView[]>("/services"),
   graph: () => request<Graph>("/graph"),
   series: (service?: string) => request<SeriesMeta[]>(service ? `/series?service=${q(service)}` : "/series"),

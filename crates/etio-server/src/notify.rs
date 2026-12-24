@@ -128,6 +128,9 @@ pub fn spawn(
 
 async fn deliver(client: &reqwest::Client, target: &Target, body: &[u8], event: &str, id: &str, handle: &EngineHandle) {
     let mut backoff = Duration::from_millis(500);
+    let mut jitter = etio_core::rng::Rng::seed_from_u64(
+        id.bytes().fold(0x57eb_400c_u64, |acc, b| acc.wrapping_mul(31).wrapping_add(u64::from(b))),
+    );
     for attempt in 1..=ATTEMPTS {
         let mut req = client
             .post(&target.hook.url)
@@ -136,6 +139,9 @@ async fn deliver(client: &reqwest::Client, target: &Target, body: &[u8], event: 
             .header("x-etio-event", event)
             .header("x-etio-incident", id)
             .body(body.to_vec());
+        for (k, v) in &target.hook.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
         if let Some(secret) = &target.secret {
             req = req.header("x-etio-signature", sign(secret.expose(), body));
         }
@@ -158,7 +164,8 @@ async fn deliver(client: &reqwest::Client, target: &Target, body: &[u8], event: 
             Err(e) => tracing::debug!(url = %target.hook.url, error = %e, attempt, "webhook delivery failed"),
         }
         if attempt < ATTEMPTS {
-            tokio::time::sleep(backoff).await;
+            let wait = backoff.mul_f64(jitter.uniform(0.75, 1.25));
+            tokio::time::sleep(wait).await;
             backoff *= 2;
         }
     }

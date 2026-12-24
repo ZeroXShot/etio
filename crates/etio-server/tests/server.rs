@@ -62,7 +62,7 @@ async fn end_to_end_over_otlp_grpc_with_persistence() {
     }
     assert!(saw_open);
 
-    // Feedback is stored.
+    // Feedback is stored and readable back via GET /incidents/{id}/feedback and GET /feedback.
     let r = http
         .post(format!("{api}/api/v1/incidents/{id}/feedback"))
         .json(&serde_json::json!({"root_cause": "cart", "comment": "confirmed"}))
@@ -70,6 +70,53 @@ async fn end_to_end_over_otlp_grpc_with_persistence() {
         .await
         .unwrap();
     assert_eq!(r.status(), 204);
+    let fb = get_json(&http, format!("{api}/api/v1/incidents/{id}/feedback")).await;
+    assert_eq!(fb.as_array().unwrap().len(), 1);
+    assert_eq!(fb[0]["root_cause"], "cart");
+    let all_fb = get_json(&http, format!("{api}/api/v1/feedback")).await;
+    assert_eq!(all_fb.as_array().unwrap().len(), 1);
+
+    // Reanalyze existing incident with an alternative baseline method.
+    let re: serde_json::Value = http
+        .post(format!("{api}/api/v1/incidents/{id}/reanalyze"))
+        .json(&serde_json::json!({"method": "max_score"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(re["method"], "max_score");
+    assert_eq!(re["ranking"][0]["service"], "cart");
+
+    // Filtered incident query works (by status and service).
+    let filtered = get_json(&http, format!("{api}/api/v1/incidents?service=cart")).await;
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    let none = get_json(&http, format!("{api}/api/v1/incidents?service=nonexistent")).await;
+    assert!(none.as_array().unwrap().is_empty());
+
+    // Maintenance silences CRUD.
+    let sil_resp = http
+        .post(format!("{api}/api/v1/silences"))
+        .json(&serde_json::json!({"service": "cart", "duration_s": 600, "reason": "deploy"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sil_resp.status(), 201);
+    let sil: serde_json::Value = sil_resp.json().await.unwrap();
+    let sil_id = sil["id"].as_str().unwrap().to_owned();
+    let silences = get_json(&http, format!("{api}/api/v1/silences")).await;
+    assert_eq!(silences.as_array().unwrap().len(), 1);
+    let del = http.delete(format!("{api}/api/v1/silences/{sil_id}")).send().await.unwrap();
+    assert_eq!(del.status(), 204);
+    let silences = get_json(&http, format!("{api}/api/v1/silences")).await;
+    assert!(silences.as_array().unwrap().is_empty());
+
+    // Security headers are present on API responses.
+    let sec_resp = http.get(format!("{api}/api/v1/status")).send().await.unwrap();
+    assert_eq!(sec_resp.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(sec_resp.headers()["x-frame-options"], "DENY");
+    assert_eq!(sec_resp.headers()["cache-control"], "no-store");
 
     // On-demand analysis at the fault start.
     let fault = (T0 + 600 * SEC) as f64 / 1e9;

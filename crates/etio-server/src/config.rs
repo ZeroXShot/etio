@@ -121,6 +121,9 @@ pub struct Webhook {
     /// File holding a secret used to sign deliveries (HMAC-SHA256).
     #[serde(default)]
     pub secret_file: Option<PathBuf>,
+    /// Optional extra static HTTP headers sent with each delivery.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
     /// Per-attempt timeout.
     #[serde(default = "default_webhook_timeout", with = "serde_duration")]
     pub timeout: Duration,
@@ -397,6 +400,19 @@ impl ServerConfig {
             }
             if w.timeout.is_zero() {
                 return Err(ConfigError::Invalid(format!("webhook `{}` timeout must be positive", w.url)));
+            }
+            for (hk, hv) in &w.headers {
+                let lower = hk.to_ascii_lowercase();
+                if hk.is_empty()
+                    || hk.len() > 128
+                    || hv.len() > 1024
+                    || hk.bytes().any(|b| !b.is_ascii_graphic() || b == b':')
+                    || hv.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    || matches!(lower.as_str(), "host" | "content-type" | "content-length" | "transfer-encoding")
+                    || lower.starts_with("x-etio-")
+                {
+                    return Err(ConfigError::Invalid(format!("invalid or reserved webhook header `{hk}`")));
+                }
             }
             for e in &w.events {
                 if !matches!(e.as_str(), "opened" | "analyzed" | "resolved") {
