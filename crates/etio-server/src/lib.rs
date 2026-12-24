@@ -29,5 +29,6 @@ pub mod tls;
 /// TLS user in the process (listeners, webhooks, edge streams, the health
 /// probe) shares it. Idempotent.
 pub fn init_crypto() {
+    #[allow(deprecated)] // `ring` avoids C/CMake build requirements (aws-lc-rs) across all targets.
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

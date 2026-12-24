@@ -53,6 +53,7 @@ pub fn client_config(ca_file: &std::path::Path) -> anyhow::Result<tonic::transpo
 /// # Errors
 /// Fails if a file cannot be read or does not contain valid PEM.
 pub fn server_config(cfg: &TlsConfig) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    #[allow(deprecated)] // `ring` avoids C/CMake build requirements (aws-lc-rs) across all targets.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder =
         rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
