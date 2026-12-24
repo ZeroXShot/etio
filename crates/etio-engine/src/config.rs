@@ -56,7 +56,7 @@ pub struct IncidentConfig {
 impl Default for IncidentConfig {
     fn default() -> Self {
         Self {
-            min_surprise: 1.0,
+            min_surprise: 1.5,
             confirm_windows: 3,
             min_services: 2,
             severe_surprise: 8.0,

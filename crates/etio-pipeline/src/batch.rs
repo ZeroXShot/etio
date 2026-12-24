@@ -211,7 +211,7 @@ pub fn trace_series(
     }
 
     // Calls into each service, as the callers saw them (see the engine).
-    let mut inbound: BTreeMap<String, [Vec<f64>; 3]> = BTreeMap::new();
+    let mut inbound: BTreeMap<String, [Vec<f64>; 4]> = BTreeMap::new();
     calls.sort_unstable_by_key(|&(w, s, ..)| (w, s));
     let mut i = 0;
     while i < calls.len() {
@@ -225,12 +225,14 @@ pub fn trace_series(
             j += 1;
         }
         let n = (j - i) as f64;
-        let arr =
-            inbound.entry(name_of(svc)).or_insert_with(|| [vec![0.0; len], vec![f64::NAN; len], vec![f64::NAN; len]]);
+        let arr = inbound
+            .entry(name_of(svc))
+            .or_insert_with(|| [vec![0.0; len], vec![f64::NAN; len], vec![f64::NAN; len], vec![f64::NAN; len]]);
         let w = w as usize;
         arr[0][w] = n / res_s;
         arr[1][w] = errors as f64 / n;
-        arr[2][w] = duration.quantile(0.95) / 1e6;
+        arr[2][w] = duration.quantile(0.5) / 1e6;
+        arr[3][w] = duration.quantile(0.95) / 1e6;
         i = j;
     }
 
@@ -246,7 +248,7 @@ pub fn trace_series(
         push("trace_local_p95", SignalCategory::SelfTime, a.local_p95);
         push("trace_requests", SignalCategory::Traffic, a.requests);
     }
-    for (service, [requests, error_rate, latency]) in inbound {
+    for (service, [requests, error_rate, latency_p50, latency_p95]) in inbound {
         series.push(Series {
             service: service.clone(),
             name: "inbound_error_rate".into(),
@@ -255,9 +257,15 @@ pub fn trace_series(
         });
         series.push(Series {
             service: service.clone(),
+            name: "inbound_latency_p50".into(),
+            category: SignalCategory::Latency,
+            values: latency_p50,
+        });
+        series.push(Series {
+            service: service.clone(),
             name: "inbound_latency_p95".into(),
             category: SignalCategory::Latency,
-            values: latency,
+            values: latency_p95,
         });
         series.push(Series {
             service,

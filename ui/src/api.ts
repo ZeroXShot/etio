@@ -44,6 +44,7 @@ export interface IncidentSummary {
 
 export interface SeriesScore {
   max: number;
+  p90?: number;
   sustained: number;
   shift: number;
   onset_s: number | null;

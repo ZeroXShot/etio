@@ -134,16 +134,21 @@ impl RankModel {
     /// experienced SRE, used until a trained model is supplied.
     #[must_use]
     pub fn heuristic() -> Self {
-        let weights: [(&str, f64); 19] = [
-            ("rel_max", 3.0),
-            ("frac_silent", 2.0),
-            ("log_max", 0.5),
-            ("rank_score", 1.0),
-            ("log_sustained", 0.3),
-            ("log_resource", 0.4),
-            ("log_trace_local", 0.4),
-            ("log_logs", 0.1),
-            ("frac_anomalous", 0.5),
+        let weights: [(&str, f64); 24] = [
+            ("rel_p90", 2.2),
+            ("rel_sustained", 1.8),
+            ("rel_max", 0.4),
+            ("rank_p90", 0.8),
+            ("rank_sustained", 0.6),
+            ("rank_score", 0.2),
+            ("log_p90", 0.5),
+            ("log_sustained", 0.5),
+            ("log_max", 0.1),
+            ("frac_silent", 2.5),
+            ("log_resource", 0.5),
+            ("log_trace_local", 0.5),
+            ("log_logs", 0.15),
+            ("frac_anomalous", 0.4),
             ("onset_lead", 0.5),
             ("has_onset", 0.2),
             ("walk", 1.5),
@@ -181,7 +186,7 @@ impl RankModel {
     /// out-of-fold results instead.
     #[must_use]
     pub fn bundled() -> Self {
-        Self::from_json(include_str!("../../models/etio-rank-v1.json")).unwrap_or_else(|_| Self::heuristic())
+        Self::from_json(include_str!("../../models/etio-rank-v2.json")).unwrap_or_else(|_| Self::heuristic())
     }
 
     /// Parses and validates a JSON model.

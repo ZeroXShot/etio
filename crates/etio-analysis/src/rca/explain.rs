@@ -63,10 +63,18 @@ pub fn reasons(
     // Order the remaining evidence by how much it moved the model's score;
     // without a model (baseline methods) fall back to a fixed order.
     let mut keys: Vec<(String, f64)> = if contributions.is_empty() {
-        ["rank_score", "log_resource", "log_trace_local", "onset_lead", "upstream_anomalous", "log_logs"]
-            .iter()
-            .map(|k| ((*k).to_owned(), 1.0))
-            .collect()
+        [
+            "rank_p90",
+            "rank_sustained",
+            "log_resource",
+            "log_trace_local",
+            "onset_lead",
+            "upstream_anomalous",
+            "log_logs",
+        ]
+        .iter()
+        .map(|k| ((*k).to_owned(), 1.0))
+        .collect()
     } else {
         contributions.iter().filter(|(_, c)| *c > 0.05).cloned().collect()
     };
@@ -75,8 +83,16 @@ pub fn reasons(
     for (name, _) in keys {
         let v = feature(features, &name);
         let reason = match name.as_str() {
-            "rel_max" | "rank_score" | "log_max" if feature(features, "rank_score") >= 1.0 => {
+            "rel_p90" | "rank_p90" | "log_p90" | "rel_max" | "rank_score" | "log_max"
+                if feature(features, "rank_p90") >= 1.0 || feature(features, "rank_score") >= 1.0 =>
+            {
                 Some("it is the most anomalous service in the window".to_owned())
+            }
+            "rel_sustained" | "rank_sustained" | "log_sustained"
+                if feature(features, "rank_sustained") >= 1.0
+                    && feature(features, "log_sustained").exp_m1() > threshold =>
+            {
+                Some("its anomaly is the most sustained across the incident window".to_owned())
             }
             "log_resource" if v.exp_m1() > threshold => Some(format!(
                 "its own resources are saturated (up to {:.1} deviations): the problem is local, not inherited",
@@ -93,7 +109,7 @@ pub fn reasons(
                 Some(format!("{:.0}% of the services that depend on it are also anomalous", 100.0 * v))
             }
             "log_logs" if v.exp_m1() > threshold => Some("its error logs increased".to_owned()),
-            "frac_silent" if v >= 0.5 => Some(format!(
+            "frac_silent" if v >= 0.3 => Some(format!(
                 "{:.0}% of its signals stopped reporting when the incident began (down or unreachable)",
                 100.0 * v
             )),
@@ -146,6 +162,7 @@ mod tests {
             category: SignalCategory::Cpu,
             score: SeriesScore {
                 max: 12.0,
+                p90: 11.0,
                 sustained: 9.0,
                 shift: 9.0,
                 onset_s: Some(0.0),

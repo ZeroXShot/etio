@@ -28,7 +28,7 @@ pub struct ScoreConfig {
 
 impl Default for ScoreConfig {
     fn default() -> Self {
-        Self { rel_floor: 1e-3, min_reference: 10, threshold: 3.0, onset_persistence: 3, onset_lookback_s: 30.0 }
+        Self { rel_floor: 5e-3, min_reference: 10, threshold: 3.0, onset_persistence: 3, onset_lookback_s: 30.0 }
     }
 }
 
@@ -54,6 +54,10 @@ pub enum Scaling {
 pub struct SeriesScore {
     /// Maximum harmful standardised deviation over the abnormal period.
     pub max: f64,
+    /// 90th-percentile harmful deviation over the abnormal period: immune to
+    /// isolated one-window blips while still capturing short/intermittent faults.
+    #[serde(default)]
+    pub p90: f64,
     /// Median harmful deviation over the abnormal period (spike-resistant).
     pub sustained: f64,
     /// Signed shift of the abnormal median, in reference scales.
@@ -175,7 +179,8 @@ pub fn score_series(
             peak_idx = split.abnormal_start + offset;
         }
     }
-    let sustained = robust::quantile_in_place(&mut harmful, 0.5);
+    let p90 = robust::quantile_in_place(&mut harmful, 0.90);
+    let sustained = robust::quantile_in_place(&mut harmful, 0.50);
     let shift = (robust::quantile_in_place(&mut abn_finite, 0.5) - center) / scale;
 
     // Onset: the first point, from a little before t0, that starts a run of
@@ -210,6 +215,7 @@ pub fn score_series(
 
     Some(SeriesScore {
         max: if max.is_finite() { max } else { 0.0 },
+        p90: if p90.is_finite() { p90 } else { 0.0 },
         sustained: if sustained.is_finite() { sustained } else { 0.0 },
         shift: if shift.is_finite() { shift } else { 0.0 },
         onset_s,
@@ -278,8 +284,12 @@ fn constant_reference_score(
     }
     let fraction = if finite > 0 { deviating as f64 / finite as f64 } else { 0.0 };
     let max = if deviating > 0 { cfg.threshold * (1.0 + 9.0 * fraction) } else { 0.0 };
+    // Ignore isolated 1–2 window blips while preserving real intermittent bursts
+    // (3+ anomalous windows or >= 10% of a short abnormal period).
+    let p90 = if deviating >= 3 || (finite < 30 && fraction >= 0.1) { max * (fraction / 0.1).min(1.0) } else { 0.0 };
     SeriesScore {
         max,
+        p90,
         sustained: if fraction >= 0.5 { max } else { 0.0 },
         shift: if fraction >= 0.5 { max } else { 0.0 },
         onset_s,

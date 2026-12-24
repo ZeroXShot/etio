@@ -776,6 +776,11 @@ impl Engine {
                 self.val_buf.push((id, if calls > 0 { errors as f64 / n } else { f64::NAN }));
             }
             if let Some(id) =
+                self.store.get_or_create(&callee, "inbound_latency_p50", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if calls > 0 { sketch.quantile(0.5) / 1e6 } else { f64::NAN }));
+            }
+            if let Some(id) =
                 self.store.get_or_create(&callee, "inbound_latency_p95", SignalCategory::Latency, Fill::Missing, w)
             {
                 self.val_buf.push((id, if calls > 0 { sketch.quantile(0.95) / 1e6 } else { f64::NAN }));
@@ -934,6 +939,11 @@ impl Engine {
                 self.store.get_or_create(callee, "inbound_error_rate", SignalCategory::Errors, Fill::Missing, w)
             {
                 self.val_buf.push((id, if calls > 0 { errors as f64 / n } else { f64::NAN }));
+            }
+            if let Some(id) =
+                self.store.get_or_create(callee, "inbound_latency_p50", SignalCategory::Latency, Fill::Missing, w)
+            {
+                self.val_buf.push((id, if calls > 0 { sketch.as_ref().quantile(0.5) / 1e6 } else { f64::NAN }));
             }
             if let Some(id) =
                 self.store.get_or_create(callee, "inbound_latency_p95", SignalCategory::Latency, Fill::Missing, w)

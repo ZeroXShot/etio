@@ -21,14 +21,19 @@ use super::score::SeriesScore;
 use crate::graph::{ServiceGraph, WalkConfig, anomaly_random_walk};
 
 /// Version of the feature definitions below.
-pub const FEATURE_SET_VERSION: u32 = 2;
+pub const FEATURE_SET_VERSION: u32 = 3;
 
 /// Canonical feature names, in vector order.
-pub const FEATURE_NAMES: [&str; 20] = [
+pub const FEATURE_NAMES: [&str; 25] = [
     "log_max",
     "rel_max",
     "rank_score",
+    "log_p90",
+    "rel_p90",
+    "rank_p90",
     "log_sustained",
+    "rel_sustained",
+    "rank_sustained",
     "log_resource",
     "log_latency",
     "log_errors",
@@ -107,23 +112,55 @@ fn category_group(c: SignalCategory) -> usize {
 struct Acc {
     /// Signed maximum score (baseline conventions can be negative).
     max: f64,
+    /// Spike-resistant 90th-percentile harmful deviation.
+    p90: f64,
     sustained: f64,
-    group_max: [f64; 7],
+    /// Spike-gated category strength `sqrt(p90 * max)`: zero on 1-window blips
+    /// (`p90 == 0`), full strength on sustained faults, and preserves strong
+    /// intermittent bursts where `p90 > 0` and `max >> p90`.
+    group_strength: [f64; 7],
+    group_p90: [f64; 7],
     n: usize,
     n_anomalous: usize,
     onset: Option<f64>,
+    fallback_onset: Option<f64>,
 }
 
 impl Default for Acc {
     fn default() -> Self {
-        Self { max: f64::NEG_INFINITY, sustained: 0.0, group_max: [0.0; 7], n: 0, n_anomalous: 0, onset: None }
+        Self {
+            max: f64::NEG_INFINITY,
+            p90: 0.0,
+            sustained: 0.0,
+            group_strength: [0.0; 7],
+            group_p90: [0.0; 7],
+            n: 0,
+            n_anomalous: 0,
+            onset: None,
+            fallback_onset: None,
+        }
     }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn rank_scores(n: usize, score_at: impl Fn(usize) -> f64) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| score_at(b).total_cmp(&score_at(a)));
+    let mut rank = vec![0usize; n];
+    for (pos, &i) in order.iter().enumerate() {
+        rank[i] = if pos > 0 && score_at(order[pos - 1]).total_cmp(&score_at(i)).is_eq() {
+            rank[order[pos - 1]]
+        } else {
+            pos
+        };
+    }
+    (0..n).map(|i| if n > 1 { 1.0 - rank[i] as f64 / (n - 1) as f64 } else { 1.0 }).collect()
 }
 
 /// Computes features for every service that owns at least one scored series
 /// or appears in the graph.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn compute(
     scored: &[ScoredSeries<'_>],
     silent: &BTreeMap<&str, (usize, usize)>,
@@ -142,7 +179,9 @@ pub fn compute(
         let a = acc.entry(s.service).or_default();
         let sc = &s.score;
         let g = category_group(s.category);
-        a.group_max[g] = a.group_max[g].max(sc.max);
+        a.group_p90[g] = a.group_p90[g].max(sc.p90);
+        let strength = (sc.p90.max(0.0) * sc.max.max(0.0)).sqrt();
+        a.group_strength[g] = a.group_strength[g].max(strength);
         // Request volume describes the workload, not the health of the
         // service: a traffic change is almost always a consequence (callers
         // failing, retries) and is kept out of the evidence ranking. It still
@@ -151,13 +190,18 @@ pub fn compute(
             continue;
         }
         a.max = a.max.max(sc.max);
+        a.p90 = a.p90.max(sc.p90);
         a.sustained = a.sustained.max(sc.sustained);
         a.n += 1;
-        if sc.max > threshold {
+        if sc.p90 > threshold {
             a.n_anomalous += 1;
             if let Some(o) = sc.onset_s {
                 a.onset = Some(a.onset.map_or(o, |cur: f64| cur.min(o)));
             }
+        } else if sc.max > threshold
+            && let Some(o) = sc.onset_s
+        {
+            a.fallback_onset = Some(a.fallback_onset.map_or(o, |cur: f64| cur.min(o)));
         }
     }
     if let Some(g) = graph {
@@ -170,55 +214,84 @@ pub fn compute(
         if a.n == 0 {
             a.max = 0.0;
         }
+        if a.onset.is_none() {
+            a.onset = a.fallback_onset;
+        }
     }
 
     let services: Vec<&str> = acc.keys().copied().collect();
     let n = services.len();
     let global_max = acc.values().map(|a| a.max).fold(0.0, f64::max);
+    let global_p90 = acc.values().map(|a| a.p90).fold(0.0, f64::max);
+    let global_sustained = acc.values().map(|a| a.sustained).fold(0.0, f64::max);
     let pos = |x: f64| x.max(0.0);
+    let silent_frac =
+        |svc: &str| silent.get(svc).map_or(0.0, |&(s, total)| if total > 0 { s as f64 / total as f64 } else { 0.0 });
 
-    // Rank by max score (ties share the better rank).
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| acc[services[b]].max.total_cmp(&acc[services[a]].max));
-    let mut rank = vec![0usize; n];
-    for (pos, &i) in order.iter().enumerate() {
-        rank[i] = if pos > 0 && acc[services[order[pos - 1]]].max.total_cmp(&acc[services[i]].max).is_eq() {
-            rank[order[pos - 1]]
-        } else {
-            pos
-        };
-    }
+    let rank_max = rank_scores(n, |i| acc[services[i]].max);
+    let rank_p90 = rank_scores(n, |i| acc[services[i]].p90);
+    let rank_sustained = rank_scores(n, |i| acc[services[i]].sustained);
 
     // Onset lead: 1 for the earliest anomalous service, 0 for the latest.
     let onsets: Vec<f64> = acc.values().filter_map(|a| a.onset).collect();
     let earliest = onsets.iter().copied().fold(f64::INFINITY, f64::min);
     let latest = onsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
-    // Graph-derived features.
+    // Graph-derived features (spike-resistant and log-compressed so a single
+    // transient outlier cannot zero out the rest of the dependency graph).
     let mut walk_score = vec![0.0; n];
     let mut callee_explained = vec![0.0; n];
     let mut upstream = vec![0.0; n];
     let mut downstream = vec![0.0; n];
     let mut is_entry = vec![0.0; n];
     let mut in_graph = vec![0.0; n];
+    // Silence threshold: a crashed service still keeps Fill::Zero and inbound
+    // series reporting, so typically 30–45% of its total series go NaN.
+    const SILENT_CRASH_FRAC: f64 = 0.3;
     if let Some(g) = graph.filter(|g| !g.is_empty()) {
-        let node_score: Vec<f64> =
-            g.names().iter().map(|name| acc.get(name.as_str()).map_or(0.0, |a| relative(a.max, global_max))).collect();
+        let mut node_score: Vec<f64> = g
+            .names()
+            .iter()
+            .map(|name| {
+                let sf = silent_frac(name);
+                let silent_boost = if sf >= SILENT_CRASH_FRAC { 5.0 * sf } else { 0.0 };
+                acc.get(name.as_str())
+                    .map_or(silent_boost, |a| pos(a.p90).ln_1p() + 0.5 * pos(a.sustained).ln_1p() + silent_boost)
+            })
+            .collect();
+        if node_score.iter().copied().fold(0.0, f64::max) <= 0.0 {
+            node_score =
+                g.names().iter().map(|name| acc.get(name.as_str()).map_or(0.0, |a| pos(a.max).ln_1p())).collect();
+        }
         let pi = anomaly_random_walk(g, &node_score, walk);
         let pi_max = pi.iter().copied().fold(0.0, f64::max);
-        let anomalous = |node: usize| acc.get(g.name(node)).is_some_and(|a| a.max > threshold);
+        let anomalous = |node: usize| {
+            let nm = g.name(node);
+            silent_frac(nm) >= SILENT_CRASH_FRAC || acc.get(nm).is_some_and(|a| a.p90 > threshold)
+        };
         for (i, svc) in services.iter().enumerate() {
             let Some(node) = g.node(svc) else { continue };
             in_graph[i] = 1.0;
             walk_score[i] = if pi_max > 0.0 { pi[node] / pi_max } else { 0.0 };
             is_entry[i] = if g.callers(node).is_empty() { 1.0 } else { 0.0 };
-            let own_latency = acc[svc].group_max[1].max(acc[svc].group_max[2]);
-            if own_latency > threshold {
+            let own_symptom = acc[svc].group_p90[1].max(acc[svc].group_p90[2]);
+            if own_symptom > threshold {
+                let own_log = own_symptom.ln_1p();
                 callee_explained[i] = g
                     .callees(node)
                     .iter()
-                    .filter_map(|&c| acc.get(g.name(c)))
-                    .map(|a| (a.max / own_latency).min(1.0))
+                    .filter_map(|&c| {
+                        let cname = g.name(c);
+                        let ca = acc.get(cname)?;
+                        let c_silent = silent_frac(cname);
+                        if c_silent >= SILENT_CRASH_FRAC && (ca.p90 > threshold || ca.max > threshold) {
+                            Some(1.0)
+                        } else if ca.p90 > threshold {
+                            Some((ca.p90.ln_1p() / own_log).min(1.0))
+                        } else {
+                            None
+                        }
+                    })
                     .fold(0.0, f64::max);
             }
             let ancestors = g.ancestors(node);
@@ -242,19 +315,23 @@ pub fn compute(
                 Some(_) => 1.0,
                 None => 0.0,
             };
-            let rank_score = if n > 1 { 1.0 - rank[i] as f64 / (n - 1) as f64 } else { 1.0 };
             let frac = if a.n > 0 { a.n_anomalous as f64 / a.n as f64 } else { 0.0 };
             let values = vec![
                 pos(a.max).ln_1p(),
                 relative(a.max, global_max),
-                rank_score,
-                a.sustained.max(0.0).ln_1p(),
-                pos(a.group_max[0]).ln_1p(),
-                pos(a.group_max[1]).ln_1p(),
-                pos(a.group_max[2]).ln_1p(),
-                pos(a.group_max[3]).ln_1p(),
-                pos(a.group_max[4]).ln_1p(),
-                pos(a.group_max[5]).ln_1p(),
+                rank_max[i],
+                pos(a.p90).ln_1p(),
+                relative(a.p90, global_p90),
+                rank_p90[i],
+                pos(a.sustained).ln_1p(),
+                relative(a.sustained, global_sustained),
+                rank_sustained[i],
+                pos(a.group_strength[0]).ln_1p(),
+                pos(a.group_strength[1]).ln_1p(),
+                pos(a.group_strength[2]).ln_1p(),
+                pos(a.group_strength[3]).ln_1p(),
+                pos(a.group_strength[4]).ln_1p(),
+                pos(a.group_strength[5]).ln_1p(),
                 frac,
                 onset_lead,
                 if a.onset.is_some() { 1.0 } else { 0.0 },
@@ -264,7 +341,7 @@ pub fn compute(
                 downstream[i],
                 is_entry[i],
                 in_graph[i],
-                silent.get(svc).map_or(0.0, |&(s, total)| if total > 0 { s as f64 / total as f64 } else { 0.0 }),
+                silent_frac(svc),
             ];
             debug_assert_eq!(values.len(), N_FEATURES);
             ServiceFeatures { service: (*svc).to_owned(), values, max_score: a.max, onset_s: a.onset }
@@ -288,6 +365,7 @@ mod tests {
     fn score(max: f64, onset: Option<f64>) -> SeriesScore {
         SeriesScore {
             max,
+            p90: max,
             sustained: max / 2.0,
             shift: max / 2.0,
             onset_s: onset,

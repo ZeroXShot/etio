@@ -43,7 +43,7 @@ def test_features_match_the_model_schema():
     svcs, x = etio.service_features(times, values, services, names, 600.0)
     model = json.loads(etio.heuristic_model())
     assert sorted(svcs) == sorted(services)
-    assert model["feature_set"] == 2
+    assert model["feature_set"] == 3
     # The model may use a subset of the feature set.
     assert x.shape[0] == len(svcs) and x.shape[1] >= len(model["features"])
     assert np.isfinite(x).all()
